@@ -1,0 +1,110 @@
+[package]
+name = "finals-replay"
+version = "0.2.0"
+edition = "2024"
+description = "Lightweight auto-recorder and match reporter for THE FINALS"
+default-run = "finals-replay"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/QuentinSoftpaw/finals-replay"
+homepage = "https://github.com/QuentinSoftpaw/finals-replay"
+authors = ["QuentinSoftpaw"]
+
+[[bin]]
+name = "finals-replay"
+path = "src/main.rs"
+
+[[bin]]
+name = "fpsmon"
+path = "src/bin/fpsmon.rs"
+
+[[bin]]
+name = "hud-replay"
+path = "src/bin/hud_replay.rs"
+
+[[bin]]
+name = "enc-test"
+path = "src/bin/enc_test.rs"
+
+[[bin]]
+name = "gpu-stress"
+path = "src/bin/gpu_stress.rs"
+
+[lib]
+name = "finals_core"
+path = "src/lib.rs"
+
+[dependencies]
+anyhow = "1"
+chrono = { version = "0.4", features = ["serde"] }
+crossbeam-channel = "0.5"
+log = "0.4"
+parking_lot = "0.12"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", features = ["tray-icon", "protocol-asset"] }
+windows-capture = "2.0.1"
+windows-future = "0.3"
+windows-core = "0.62"
+
+[dependencies.windows]
+version = "0.62"
+features = [
+    "Foundation",
+    "Foundation_Collections",
+    "Globalization",
+    "Graphics_Capture",
+    "Graphics_DirectX_Direct3D11",
+    "Graphics_Imaging",
+    "Media_Core",
+    "Media_MediaProperties",
+    "Media_Ocr",
+    "Media_Transcoding",
+    "Security_Cryptography",
+    "Storage",
+    "Storage_Streams",
+    "System_Threading",
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D_Fxc",
+    "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Media_Audio",
+    "Win32_Media_KernelStreaming",
+    "Win32_Media_MediaFoundation",
+    "Win32_Media_Multimedia",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Diagnostics_Etw",
+    "Win32_System_Time",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_UI_Shell",
+    "Win32_System_Performance",
+    "Win32_System_Registry",
+    "Win32_Security",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_System_WinRT",
+    "Win32_System_WinRT_Direct3D11",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Input_KeyboardAndMouse",
+]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+panic = "unwind"

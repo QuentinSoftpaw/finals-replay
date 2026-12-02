@@ -1,0 +1,57 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Finals Replay",
+  "version": "0.2.0",
+  "identifier": "com.finalsreplay.app",
+  "build": {
+    "frontendDist": "../ui"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "label": "main",
+        "create": false,
+        "title": "Finals Replay",
+        "width": 1360,
+        "height": 860,
+        "minWidth": 1000,
+        "minHeight": 640,
+        "backgroundColor": "#0d0f12",
+        "decorations": false,
+        "shadow": true
+      }
+    ],
+    "security": {
+      "csp": null,
+      "assetProtocol": {
+        "enable": true,
+        "scope": []
+      }
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": [
+      "nsis"
+    ],
+    "icon": [
+      "icons/icon.ico",
+      "icons/icon.png"
+    ],
+    "publisher": "QuentinSoftpaw",
+    "shortDescription": "Auto-recorder and match reporter for THE FINALS",
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser",
+        "installerHooks": "./installer-hooks.nsh",
+        "installerIcon": "icons/icon.ico"
+      }
+    },
+    "license": "GPL-3.0-or-later",
+    "homepage": "https://github.com/QuentinSoftpaw/finals-replay",
+    "copyright": "Copyright (C) 2026 QuentinSoftpaw. Licensed under the GNU GPL v3 or later.",
+    "category": "Video",
+    "longDescription": "Records THE FINALS automatically and turns each game into a report: full footage, your elims, deaths, assists and revives on a timeline, the lobby scoreboard, and ranked progress."
+  }
+}

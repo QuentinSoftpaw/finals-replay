@@ -1,0 +1,16 @@
+app/target/
+app/gen/
+dist/
+devtest/recordings/
+devtest/*.png
+devtest/*.mp4
+devtest/screens/
+devtest/*.jpg
+devtest/enc/
+devtest/maps/
+devtest/qc/
+devtest/ranked/
+devtest/real/
+devtest/replay*/
+devtest/hw/
+devtest/hw-capture-report.md

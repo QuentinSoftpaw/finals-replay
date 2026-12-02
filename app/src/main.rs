@@ -1,0 +1,726 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use std::sync::Arc;
+
+use finals_core::engine::{self, Command, EngineEvent, EngineHandle, Status};
+use finals_core::session::{EventKind, EventStatus, Session};
+use finals_core::settings::{Settings, config_dir};
+use finals_core::store::{SessionSummary, Store};
+use finals_core::types::Source;
+use parking_lot::Mutex;
+use serde::Serialize;
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
+
+struct AppState {
+    settings: Mutex<Settings>,
+    engine: EngineHandle,
+    /// A game to open once the window (created on demand) has loaded.
+    open_game: Mutex<Option<String>>,
+    /// The game being exported to a single video, if any.
+    exporting: Arc<Mutex<Option<String>>>,
+}
+
+impl AppState {
+    fn store(&self) -> Result<Store, String> {
+        Store::new(&self.settings.lock().recordings_dir).map_err(|e| e.to_string())
+    }
+}
+
+// ---------------------------------------------------------------- media protocol
+// Footage is served over a small custom protocol (`media://`, which WebView2
+// sees as http://media.localhost/...) instead of Tauri's asset protocol, whose
+// byte-range handling made video stutter and replay in WebView2. Every request
+// answers exactly the range asked for, and only files inside the recordings
+// folder are served.
+
+const MEDIA_MAX_CHUNK: u64 = 2 * 1024 * 1024;
+
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Parse "bytes=a-b" / "bytes=a-" / "bytes=-n" into an inclusive range.
+fn parse_range(h: &str, len: u64) -> Option<(u64, u64)> {
+    let r = h.trim().strip_prefix("bytes=")?.split(',').next()?.trim();
+    let (a, b) = r.split_once('-')?;
+    let (start, end) = if a.is_empty() {
+        let n: u64 = b.parse().ok()?;
+        (len.saturating_sub(n), len.checked_sub(1)?)
+    } else {
+        let s: u64 = a.parse().ok()?;
+        let e = if b.is_empty() { len.checked_sub(1)? } else { b.parse::<u64>().ok()?.min(len.checked_sub(1)?) };
+        (s, e)
+    };
+    (start <= end && start < len).then_some((start, end))
+}
+
+fn media_response(root: &std::path::Path, req: &tauri::http::Request<Vec<u8>>) -> tauri::http::Response<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    use tauri::http::{Response, StatusCode, header};
+    let err = |code: StatusCode| Response::builder().status(code).body(Vec::new()).unwrap();
+    let raw = percent_decode(req.uri().path().trim_start_matches('/'));
+    let path = std::path::PathBuf::from(raw);
+    let (Ok(p), Ok(r)) = (path.canonicalize(), root.canonicalize()) else { return err(StatusCode::NOT_FOUND) };
+    if !p.starts_with(&r) {
+        return err(StatusCode::FORBIDDEN);
+    }
+    let Ok(mut f) = std::fs::File::open(&p) else { return err(StatusCode::NOT_FOUND) };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let ext = p.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    let ctype = match ext.as_str() {
+        "mp4" => "video/mp4",
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        _ => "application/octet-stream",
+    };
+    let range = req.headers().get(header::RANGE).and_then(|v| v.to_str().ok()).map(|h| parse_range(h, len));
+    let (start, end, partial) = match range {
+        Some(Some((s, e))) => (s, e.min(s + MEDIA_MAX_CHUNK - 1), true),
+        Some(None) => {
+            return Response::builder()
+                .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                .header(header::CONTENT_RANGE, format!("bytes */{len}"))
+                .body(Vec::new())
+                .unwrap();
+        }
+        None => (0, len.saturating_sub(1), false),
+    };
+    let n = if len == 0 { 0 } else { end - start + 1 };
+    let mut buf = vec![0u8; n as usize];
+    if f.seek(SeekFrom::Start(start)).and_then(|_| f.read_exact(&mut buf)).is_err() {
+        return err(StatusCode::INTERNAL_SERVER_ERROR);
+    }
+    let mut b = Response::builder()
+        .header(header::CONTENT_TYPE, ctype)
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::CONTENT_LENGTH, n.to_string())
+        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*");
+    b = if partial { b.status(StatusCode::PARTIAL_CONTENT).header(header::CONTENT_RANGE, format!("bytes {start}-{end}/{len}")) } else { b.status(StatusCode::OK) };
+    b.body(buf).unwrap()
+}
+
+#[derive(Serialize)]
+struct ChunkView {
+    file: String,
+    path: String,
+    start_ms: i64,
+    end_ms: i64,
+    exists: bool,
+}
+
+#[derive(Serialize)]
+struct SessionView {
+    session: Session,
+    chunks: Vec<ChunkView>,
+    live: bool,
+}
+
+fn session_view(store: &Store, s: Session, live_id: Option<&str>) -> SessionView {
+    let chunks = s
+        .chunks
+        .iter()
+        .map(|c| {
+            let p = store.chunk_path(&c.file);
+            ChunkView { file: c.file.clone(), exists: p.exists(), path: p.to_string_lossy().to_string(), start_ms: c.start_ms, end_ms: c.end_ms }
+        })
+        .collect();
+    let live = live_id == Some(s.id.as_str());
+    SessionView { session: s, chunks, live }
+}
+
+fn live_id(state: &AppState) -> Option<String> {
+    state.engine.status.lock().as_ref().and_then(|s| s.live.as_ref().map(|l| l.id.clone()))
+}
+
+#[tauri::command]
+fn get_status(state: State<AppState>) -> Option<Status> {
+    state.engine.status.lock().clone()
+}
+
+#[tauri::command]
+fn get_settings(state: State<AppState>) -> Settings {
+    state.settings.lock().clone()
+}
+
+#[tauri::command]
+fn save_settings(app: AppHandle, state: State<AppState>, settings: Settings) -> Result<Settings, String> {
+    let s = settings.sanitized();
+    std::fs::create_dir_all(&s.recordings_dir).map_err(|e| format!("Recordings folder: {e}"))?;
+    s.save().map_err(|e| e.to_string())?;
+    if let Err(e) = finals_core::autostart::apply(s.start_with_windows) {
+        log::warn!("start with Windows: {e}");
+    }
+    let _ = app.asset_protocol_scope().allow_directory(&s.recordings_dir, true);
+    *state.settings.lock() = s.clone();
+    let _ = state.engine.tx.send(Command::SettingsChanged(s.clone()));
+    Ok(s)
+}
+
+#[derive(Clone, Serialize)]
+struct ExportEvent {
+    id: String,
+    progress: f32,
+    path: Option<String>,
+    error: Option<String>,
+}
+
+/// Merges a game's footage into one MP4 in `<recordings>\exports`, in the
+/// background. Progress, then the saved path or an error, arrive as
+/// "export" events.
+#[tauri::command]
+fn export_game(app: AppHandle, state: State<AppState>, id: String) -> Result<(), String> {
+    if live_id(&state).as_deref() == Some(id.as_str()) {
+        return Err("This game is still recording.".into());
+    }
+    {
+        let mut busy = state.exporting.lock();
+        if busy.is_some() {
+            return Err("Another game is being exported.".into());
+        }
+        *busy = Some(id.clone());
+    }
+    let store = state.store()?;
+    let busy = state.exporting.clone();
+    let prep = (|| -> Result<(Vec<std::path::PathBuf>, std::path::PathBuf), String> {
+        let s = store.load_session(&id).map_err(|e| e.to_string())?;
+        let chunks: Vec<_> = s.chunks.iter().map(|c| store.chunk_path(&c.file)).filter(|p| p.exists()).collect();
+        if chunks.is_empty() {
+            return Err("This game has no footage.".into());
+        }
+        let dir = store.root.join("exports");
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        Ok((chunks, finals_core::export::unique_path(&dir, &finals_core::export::export_name(&s))))
+    })();
+    let (chunks, out) = match prep {
+        Ok(v) => v,
+        Err(e) => {
+            *busy.lock() = None;
+            return Err(e);
+        }
+    };
+    std::thread::spawn(move || {
+        let mut last = -1.0f32;
+        let res = finals_core::export::merge_chunks(
+            &chunks,
+            &out,
+            &mut |p| {
+                if p - last >= 0.01 {
+                    last = p;
+                    let _ = app.emit("export", ExportEvent { id: id.clone(), progress: p, path: None, error: None });
+                }
+            },
+            &|| false,
+        );
+        *busy.lock() = None;
+        let ev = match res {
+            Ok(()) => ExportEvent { id: id.clone(), progress: 1.0, path: Some(out.to_string_lossy().into_owned()), error: None },
+            Err(e) => {
+                log::warn!("export {id}: {e:#}");
+                ExportEvent { id: id.clone(), progress: 0.0, path: None, error: Some(format!("{e:#}")) }
+            }
+        };
+        let _ = app.emit("export", ev);
+    });
+    Ok(())
+}
+
+/// The game the window should open on, if it was created to show one.
+#[tauri::command]
+fn take_open_game(state: State<AppState>) -> Option<String> {
+    state.open_game.lock().take()
+}
+
+/// The title bar's close button: hide to the tray, or quit if that setting is off.
+#[tauri::command]
+fn close_window(app: AppHandle, window: tauri::WebviewWindow, state: State<AppState>) {
+    if state.settings.lock().close_to_tray {
+        let _ = window.hide();
+    } else {
+        let _ = state.engine.tx.send(Command::Shutdown);
+        std::thread::sleep(std::time::Duration::from_millis(2500));
+        app.exit(0);
+    }
+}
+
+#[tauri::command]
+fn ranked_history(state: State<AppState>) -> Result<Vec<finals_core::ranked::HistoryEntry>, String> {
+    Ok(state.store()?.ranked_history())
+}
+
+#[tauri::command]
+fn list_sessions(state: State<AppState>) -> Result<Vec<SessionSummary>, String> {
+    Ok(state.store()?.summaries())
+}
+
+#[tauri::command]
+fn get_session(state: State<AppState>, id: String) -> Result<SessionView, String> {
+    let store = state.store()?;
+    let s = store.load_session(&id).map_err(|e| e.to_string())?;
+    Ok(session_view(&store, s, live_id(&state).as_deref()))
+}
+
+/// Post-match work (deaths lined up with the footage, map art) for a report
+/// that hasn't had it yet: normally done in the background after the game,
+/// this catches up when a game page is opened first. Returns the updated
+/// report if event times changed.
+#[tauri::command]
+async fn align_session(state: State<'_, AppState>, id: String) -> Result<Option<SessionView>, String> {
+    let live = live_id(&state);
+    if live.as_deref() == Some(id.as_str()) {
+        return Ok(None);
+    }
+    let root = state.store()?.root.clone();
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        let store = Store::new(&root).map_err(|e| e.to_string())?;
+        let s = finals_core::postmatch::run(&store, &id, &|| false).map_err(|e| e.to_string())?;
+        Ok::<_, String>(s.map(|s| session_view(&store, s, None)))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    Ok(res.map(|mut v| {
+        v.live = false;
+        v
+    }))
+}
+
+/// Loading-screen stills per map, for the games list.
+#[tauri::command]
+fn map_art(state: State<AppState>) -> Result<std::collections::BTreeMap<String, finals_core::store::MapArt>, String> {
+    Ok(state.store()?.map_art())
+}
+
+#[tauri::command]
+fn delete_session(state: State<AppState>, id: String) -> Result<(), String> {
+    if live_id(&state).as_deref() == Some(id.as_str()) {
+        return Err("This game is still in progress.".into());
+    }
+    state.store()?.delete_session(&id).map_err(|e| e.to_string())
+}
+
+/// action: "remove" | "restore" | "confirm"
+#[tauri::command]
+fn update_event(state: State<AppState>, session_id: String, event_id: u32, action: String) -> Result<SessionView, String> {
+    let store = state.store()?;
+    let mut s = store.load_session(&session_id).map_err(|e| e.to_string())?;
+    let mut found = false;
+    for m in &mut s.matches {
+        if let Some(e) = m.events.iter_mut().find(|e| e.id == event_id) {
+            found = true;
+            match action.as_str() {
+                "remove" => {
+                    e.status = EventStatus::Removed;
+                    e.user_locked = false;
+                }
+                "restore" => {
+                    // Restored by hand: automatic passes leave it alone.
+                    e.status = EventStatus::Unverified;
+                    e.user_locked = true;
+                }
+                "confirm" => e.user_locked = true,
+                _ => return Err("unknown action".into()),
+            }
+        }
+    }
+    if !found {
+        // Inferred markers are regenerated on recalibration; pin one to keep it.
+        return Err("Event not found".into());
+    }
+    s.recompute();
+    store.save_session(&s).map_err(|e| e.to_string())?;
+    Ok(session_view(&store, s, live_id(&state).as_deref()))
+}
+
+/// Name the other player of an elim/death by hand (None hands it back to
+/// the automatic reads).
+#[tauri::command]
+fn set_event_who(state: State<AppState>, session_id: String, event_id: u32, who: Option<String>) -> Result<SessionView, String> {
+    let store = state.store()?;
+    let mut s = store.load_session(&session_id).map_err(|e| e.to_string())?;
+    let who = who.map(|w| w.trim().to_string()).filter(|w| !w.is_empty());
+    let e = s
+        .matches
+        .iter_mut()
+        .flat_map(|m| m.events.iter_mut())
+        .find(|e| e.id == event_id && matches!(e.kind, EventKind::Elim | EventKind::Death))
+        .ok_or("Event not found")?;
+    if let Some(w) = &who {
+        e.detail = Some(w.clone());
+        e.user_locked = true;
+    }
+    e.user_who = who;
+    s.recompute();
+    store.save_session(&s).map_err(|e| e.to_string())?;
+    Ok(session_view(&store, s, live_id(&state).as_deref()))
+}
+
+/// RS going in and after a ranked game, entered by hand (None clears one).
+/// The ranked games around it are worked out again.
+#[tauri::command]
+fn set_ranked_rs(state: State<AppState>, session_id: String, before: Option<i32>, after: Option<i32>) -> Result<SessionView, String> {
+    let store = state.store()?;
+    let mut s = store.load_session(&session_id).map_err(|e| e.to_string())?;
+    let ok = |v: Option<i32>| v.filter(|x| (0..=200_000).contains(x));
+    let r = s.ranked.get_or_insert_with(Default::default);
+    r.rs_before_manual = ok(before);
+    r.rs_after_manual = ok(after);
+    r.reconcile();
+    store.save_session(&s).map_err(|e| e.to_string())?;
+    store.heal_ranked();
+    let s = store.load_session(&session_id).map_err(|e| e.to_string())?;
+    Ok(session_view(&store, s, live_id(&state).as_deref()))
+}
+
+/// Add a manual elim/death/bookmark at a time (used from the replay viewer).
+#[tauri::command]
+fn add_event(state: State<AppState>, session_id: String, t_ms: i64, kind: String) -> Result<SessionView, String> {
+    let store = state.store()?;
+    let mut s = store.load_session(&session_id).map_err(|e| e.to_string())?;
+    let kind = match kind.as_str() {
+        "elim" => EventKind::Elim,
+        "death" => EventKind::Death,
+        _ => EventKind::Bookmark,
+    };
+    let idx = s.matches.iter().rposition(|m| m.started_ms <= t_ms).unwrap_or(0);
+    if s.matches.is_empty() {
+        return Err("No matches in this game".into());
+    }
+    let id = s.next_event_id.max(1);
+    s.next_event_id = id + 1;
+    s.matches[idx].events.push(finals_core::session::Event {
+        id,
+        t_ms,
+        kind,
+        detail: Some("Added manually".into()),
+        raw_detail: None,
+        team: None,
+        source: Source::Manual,
+        confidence: 1.0,
+        status: EventStatus::Unverified,
+        range_start_ms: None,
+        user_locked: true,
+        user_who: None,
+    });
+    s.recompute();
+    store.save_session(&s).map_err(|e| e.to_string())?;
+    Ok(session_view(&store, s, live_id(&state).as_deref()))
+}
+
+#[tauri::command]
+fn finish_session(state: State<AppState>) {
+    let _ = state.engine.tx.send(Command::FinishSession);
+}
+
+#[tauri::command]
+fn add_live_bookmark(state: State<AppState>) {
+    let _ = state.engine.tx.send(Command::Bookmark);
+}
+
+#[tauri::command]
+fn start_overhead_test(state: State<AppState>) {
+    let _ = state.engine.tx.send(Command::OverheadTest);
+}
+
+#[tauri::command]
+fn open_path(path: String) -> Result<(), String> {
+    let p = std::path::PathBuf::from(&path);
+    let _ = std::fs::create_dir_all(&p);
+    std::process::Command::new("explorer").arg(p).spawn().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+fn open_config_dir() -> Result<(), String> {
+    open_path(config_dir().to_string_lossy().to_string())
+}
+
+const SUPPORT_URL: &str = "https://ko-fi.com/quentinsoftpaw";
+
+/// Opens the fixed Ko-fi page in the default browser (no URL comes from the UI).
+#[tauri::command]
+fn open_support() -> Result<(), String> {
+    std::process::Command::new("explorer").arg(SUPPORT_URL).spawn().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+fn reveal_file(path: String) -> Result<(), String> {
+    std::process::Command::new("explorer").arg(format!("/select,{path}")).spawn().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn single_instance() -> bool {
+    use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
+    use windows::Win32::System::Threading::CreateMutexW;
+    use windows::core::w;
+    unsafe {
+        let h = CreateMutexW(None, true, w!("Local\\FinalsReplaySingleInstance"));
+        if h.is_err() {
+            return true;
+        }
+        // Leak the handle: held for the life of the process.
+        std::mem::forget(h);
+        GetLastError() != ERROR_ALREADY_EXISTS
+    }
+}
+
+/// Shows the main window, creating it first if the app started in the tray
+/// (the web view isn't loaded until someone opens it). Returns true if it
+/// already existed.
+fn show_main(app: &AppHandle) -> bool {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.unminimize();
+        let _ = w.show();
+        let _ = w.set_focus();
+        return true;
+    }
+    if let Some(cfg) = app.config().app.windows.iter().find(|w| w.label == "main") {
+        match tauri::WebviewWindowBuilder::from_config(app, cfg).and_then(|b| b.build()) {
+            Ok(w) => {
+                let _ = w.set_focus();
+            }
+            Err(e) => log::error!("couldn't open the window: {e}"),
+        }
+    }
+    false
+}
+
+const SHOW_EVENT: windows::core::PCWSTR = windows::core::w!("Local\\FinalsReplayShow");
+
+/// Another launch (Start menu, shortcut) signals the running instance to
+/// show its window, whether or not one exists yet.
+fn listen_for_show(app: AppHandle) {
+    use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+    let Ok(ev) = (unsafe { CreateEventW(None, false, false, SHOW_EVENT) }) else { return };
+    let ev = ev.0 as usize;
+    std::thread::spawn(move || loop {
+        let h = windows::Win32::Foundation::HANDLE(ev as *mut _);
+        unsafe { WaitForSingleObject(h, INFINITE) };
+        let a = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            show_main(&a);
+        });
+    });
+}
+
+fn signal_running_instance() {
+    use windows::Win32::System::Threading::{EVENT_MODIFY_STATE, OpenEventW, SetEvent};
+    unsafe {
+        if let Ok(h) = OpenEventW(EVENT_MODIFY_STATE, false, SHOW_EVENT) {
+            let _ = SetEvent(h);
+        }
+    }
+}
+
+fn main() {
+    finals_core::logging::init(Some(&config_dir().join("logs").join("app.log")));
+    std::panic::set_hook(Box::new(|info| {
+        log::error!("panic: {info}");
+    }));
+    if !single_instance() {
+        log::warn!("another instance is already running");
+        if !finals_core::autostart::started_in_tray(std::env::args()) {
+            signal_running_instance();
+        }
+        return;
+    }
+    log::info!("Finals Replay {} starting", env!("CARGO_PKG_VERSION"));
+
+    let settings = Settings::load();
+    if !Settings::path().exists() {
+        let _ = settings.save();
+    }
+    // Keeps the Run entry pointing at this executable (or removes it).
+    if let Err(e) = finals_core::autostart::apply(settings.start_with_windows) {
+        log::warn!("start with Windows: {e}");
+    }
+    // From the Run entry: stay in the tray (setup still shows on a first run).
+    let tray_start = finals_core::autostart::started_in_tray(std::env::args()) && settings.setup_done;
+
+    tauri::Builder::default()
+        .register_asynchronous_uri_scheme_protocol("media", |ctx, req, responder| {
+            let root = ctx.app_handle().try_state::<AppState>().map(|s| s.settings.lock().recordings_dir.clone());
+            std::thread::spawn(move || match root {
+                Some(root) => responder.respond(media_response(&root, &req)),
+                None => responder.respond(tauri::http::Response::builder().status(503).body(Vec::new()).unwrap()),
+            });
+        })
+        .setup(move |app| {
+            let handle = app.handle().clone();
+            let _ = std::fs::create_dir_all(&settings.recordings_dir);
+            let _ = app.asset_protocol_scope().allow_directory(&settings.recordings_dir, true);
+
+            let h2 = handle.clone();
+            // The last game finished while THE FINALS was open: shown when it closes.
+            let last_game: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+            let on_event: Arc<dyn Fn(EngineEvent) + Send + Sync> = Arc::new(move |ev| match ev {
+                EngineEvent::Status(s) => {
+                    let _ = h2.emit("status", s);
+                }
+                EngineEvent::SessionSaved(id) => {
+                    *last_game.lock() = Some(id.clone());
+                    let _ = h2.emit("session-saved", id);
+                }
+                EngineEvent::GameClosed => {
+                    // Popping up while the game is open would steal focus from
+                    // it, so the window comes back once THE FINALS closes, on
+                    // that session's last game, if it was tucked away.
+                    let Some(id) = last_game.lock().take() else { return };
+                    let away = match h2.get_webview_window("main") {
+                        Some(w) => !w.is_visible().unwrap_or(true) || w.is_minimized().unwrap_or(false),
+                        None => true,
+                    };
+                    if away {
+                        let h3 = h2.clone();
+                        let _ = h2.run_on_main_thread(move || {
+                            if show_main(&h3) {
+                                let _ = h3.emit("open-game", id);
+                            } else {
+                                // A new window asks for it once loaded.
+                                *h3.state::<AppState>().open_game.lock() = Some(id);
+                            }
+                        });
+                    }
+                }
+                EngineEvent::SessionUpdated(id) => {
+                    let _ = h2.emit("session-updated", id);
+                }
+                EngineEvent::GameDetected => {
+                    let _ = h2.emit("game-detected", ());
+                }
+            });
+            let eng = engine::start(settings.clone(), on_event);
+            // `--overhead-test`: run the overhead test as soon as the game is up.
+            if std::env::args().any(|a| a == "--overhead-test") {
+                let _ = eng.tx.send(Command::OverheadTest);
+            }
+            app.manage(AppState { settings: Mutex::new(settings.clone()), engine: eng, open_game: Mutex::new(None), exporting: Arc::new(Mutex::new(None)) });
+            listen_for_show(handle.clone());
+            if !tray_start {
+                show_main(&handle);
+            }
+
+            // Tray
+            let open = MenuItem::with_id(app, "open", "Open Finals Replay", true, None::<&str>)?;
+            let finish = MenuItem::with_id(app, "finish", "End current game now", true, None::<&str>)?;
+            let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&open, &finish, &quit])?;
+            let mut tray = TrayIconBuilder::with_id("main").tooltip("Finals Replay").menu(&menu).show_menu_on_left_click(false);
+            if let Some(icon) = app.default_window_icon() {
+                tray = tray.icon(icon.clone());
+            }
+            tray.on_menu_event(|app, e| match e.id.as_ref() {
+                "open" => {
+                    show_main(app);
+                }
+                "finish" => {
+                    let st = app.state::<AppState>();
+                    let _ = st.engine.tx.send(Command::FinishSession);
+                }
+                "quit" => {
+                    let st = app.state::<AppState>();
+                    let _ = st.engine.tx.send(Command::Shutdown);
+                    // Give the engine a moment to finalise the running chunk/report.
+                    std::thread::sleep(std::time::Duration::from_millis(2500));
+                    app.exit(0);
+                }
+                _ => {}
+            })
+            .on_tray_icon_event(|tray, e| {
+                if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = e {
+                    show_main(tray.app_handle());
+                }
+            })
+            .build(app)?;
+            let _ = handle;
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                let st = window.state::<AppState>();
+                if st.settings.lock().close_to_tray {
+                    api.prevent_close();
+                    let _ = window.hide();
+                } else {
+                    let _ = st.engine.tx.send(Command::Shutdown);
+                    std::thread::sleep(std::time::Duration::from_millis(2500));
+                }
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_status,
+            take_open_game,
+            export_game,
+            get_settings,
+            save_settings,
+            list_sessions,
+            ranked_history,
+            close_window,
+            get_session,
+            align_session,
+            map_art,
+            delete_session,
+            update_event,
+            set_event_who,
+            add_event,
+            set_ranked_rs,
+            finish_session,
+            add_live_bookmark,
+            start_overhead_test,
+            open_path,
+            open_config_dir,
+            open_support,
+            reveal_file
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running Finals Replay");
+}
+
+#[cfg(test)]
+mod media_tests {
+    use super::*;
+
+    #[test]
+    fn ranges() {
+        assert_eq!(parse_range("bytes=0-", 100), Some((0, 99)));
+        assert_eq!(parse_range("bytes=10-19", 100), Some((10, 19)));
+        assert_eq!(parse_range("bytes=90-200", 100), Some((90, 99)));
+        assert_eq!(parse_range("bytes=-10", 100), Some((90, 99)));
+        assert_eq!(parse_range("bytes=100-", 100), None);
+        assert_eq!(parse_range("items=0-1", 100), None);
+    }
+
+    #[test]
+    fn decodes_paths_and_serves_only_inside_root() {
+        assert_eq!(percent_decode("C%3A%5CUsers%5Cme%20x.mp4"), r"C:\Users\me x.mp4");
+        let root = std::env::temp_dir().join("fr_media_test");
+        let _ = std::fs::create_dir_all(&root);
+        let f = root.join("a.mp4");
+        std::fs::write(&f, (0u8..=255).collect::<Vec<_>>()).unwrap();
+        let enc = |p: &std::path::Path| p.to_string_lossy().bytes().map(|b| format!("%{b:02X}")).collect::<String>();
+        let req = tauri::http::Request::builder().uri(format!("http://media.localhost/{}", enc(&f))).header("Range", "bytes=16-31").body(Vec::new()).unwrap();
+        let r = media_response(&root, &req);
+        assert_eq!(r.status(), 206);
+        assert_eq!(r.body(), &(16u8..=31).collect::<Vec<_>>());
+        assert_eq!(r.headers()["content-range"], "bytes 16-31/256");
+        let outside = std::env::temp_dir().join("fr_media_outside.mp4");
+        std::fs::write(&outside, b"x").unwrap();
+        let req = tauri::http::Request::builder().uri(format!("http://media.localhost/{}", enc(&outside))).body(Vec::new()).unwrap();
+        assert_eq!(media_response(&root, &req).status(), 403);
+    }
+}

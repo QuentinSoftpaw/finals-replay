@@ -1,0 +1,269 @@
+//! User settings, persisted as JSON in %APPDATA%\FinalsReplay.
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Quality {
+    Low,
+    Medium,
+    High,
+    /// Up to 1440p at 120 fps: big files, and the extra encoding can cost
+    /// in-game FPS on a busy machine.
+    Max,
+}
+
+/// Which games are recorded.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RecordFilter {
+    #[default]
+    All,
+    Ranked,
+    /// The modes in `Settings::record_modes`.
+    Custom,
+}
+
+/// Game modes the app can tell apart (as `detector` names them).
+pub const GAME_MODES: [&str; 10] = ["Ranked", "World Tour", "Quick Cash", "Bank It", "Power Shift", "Team Deathmatch", "Terminal Attack", "Head 2 Head", "Point Break", "Practice Range"];
+
+/// Which capture/encode pipeline records footage.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptureEngine {
+    /// Windows.Media.Transcoding (MediaTranscoder fed by a MediaStreamSource).
+    Standard,
+    /// IMFSinkWriter sharing the capture's D3D11 device, frames stay on the
+    /// GPU end to end. Falls back to Standard on any failure.
+    #[default]
+    Hardware,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct EncodePreset {
+    pub height: u32,
+    pub fps: u32,
+    pub bitrate: u32,
+}
+
+impl Quality {
+    pub fn preset(self) -> EncodePreset {
+        match self {
+            // ~1.1 GB per hour: plenty to read the killfeed and see fights.
+            Quality::Low => EncodePreset { height: 720, fps: 30, bitrate: 2_500_000 },
+            // ~2.3 GB per hour
+            Quality::Medium => EncodePreset { height: 900, fps: 30, bitrate: 5_000_000 },
+            // ~4.5 GB per hour
+            Quality::High => EncodePreset { height: 1080, fps: 60, bitrate: 10_000_000 },
+            // ~18 GB per hour. Never above the game window's own size.
+            Quality::Max => EncodePreset { height: 1440, fps: 120, bitrate: 40_000_000 },
+        }
+    }
+    pub fn gb_per_hour(self) -> f32 {
+        let p = self.preset();
+        (p.bitrate as f32 + 160_000.0) / 8.0 * 3600.0 / 1e9
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    /// In-game name (Embark ID); the "#1234" suffix is optional.
+    pub player_name: String,
+    pub quality: Quality,
+    pub record_audio: bool,
+    pub recordings_dir: PathBuf,
+    /// Footage of the oldest games is deleted beyond this (stats are kept).
+    pub storage_cap_gb: f32,
+    /// Executable name of the game.
+    pub game_process: String,
+    /// Save periodic screenshots + OCR logs for tuning detection.
+    pub diagnostics: bool,
+    pub diagnostics_cap_gb: f32,
+    pub chunk_seconds: u32,
+    pub close_to_tray: bool,
+    /// In Diamond 1, compare your RS with the public leaderboard to show your
+    /// Top 500 position (no personal data is sent).
+    pub top500: bool,
+    /// Jumping to an event (feed, timeline, Prev/Next) starts playback this
+    /// many seconds before it.
+    pub lead_in_s: f32,
+    /// Capture/encode pipeline; applies from the next chunk.
+    pub capture_engine: CaptureEngine,
+    /// Version of the engine default applied (1: Hardware became the
+    /// default; settings saved before it move to Hardware once).
+    #[serde(default)]
+    pub engine_default: u32,
+    /// Which games are recorded (footage and report).
+    pub record_filter: RecordFilter,
+    /// The modes recorded with `RecordFilter::Custom`.
+    pub record_modes: Vec<String>,
+    /// Launch hidden in the tray when Windows starts. On for new installs;
+    /// settings saved before it existed stay off until chosen.
+    #[serde(default)]
+    pub start_with_windows: bool,
+    /// The first-run setup has been shown (or skipped). Settings saved
+    /// before it existed count as set up.
+    #[serde(default = "yes")]
+    pub setup_done: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl Settings {
+    /// Whether a game of this mode is recorded. An unknown mode is (the mode
+    /// is often only read partway through; footage is kept until then).
+    pub fn wants_mode(&self, mode: Option<&str>) -> bool {
+        let Some(mode) = mode else { return true };
+        let ranked = mode.to_ascii_lowercase().contains("rank");
+        match self.record_filter {
+            RecordFilter::All => true,
+            RecordFilter::Ranked => ranked,
+            RecordFilter::Custom => self.record_modes.iter().any(|m| m.eq_ignore_ascii_case(mode) || (ranked && m.eq_ignore_ascii_case("Ranked"))),
+        }
+    }
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        let videos = std::env::var_os("USERPROFILE")
+            .map(|p| PathBuf::from(p).join("Videos"))
+            .unwrap_or_else(|| PathBuf::from("."));
+        Self {
+            player_name: String::new(),
+            quality: Quality::Low,
+            record_audio: true,
+            recordings_dir: videos.join("Finals Replay"),
+            storage_cap_gb: 40.0,
+            game_process: DEFAULT_GAME_PROCESS.into(),
+            diagnostics: true,
+            diagnostics_cap_gb: 3.0,
+            chunk_seconds: 120,
+            close_to_tray: true,
+            top500: true,
+            lead_in_s: 5.0,
+            capture_engine: CaptureEngine::Hardware,
+            engine_default: ENGINE_DEFAULT,
+            record_filter: RecordFilter::All,
+            record_modes: vec!["Ranked".into(), "World Tour".into()],
+            start_with_windows: true,
+            setup_done: false,
+        }
+    }
+}
+
+/// See `Settings::engine_default`.
+pub const ENGINE_DEFAULT: u32 = 1;
+
+/// THE FINALS runs as Discovery-d.exe (allow variants).
+pub const DEFAULT_GAME_PROCESS: &str = "Discovery*.exe";
+
+pub fn config_dir() -> PathBuf {
+    std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("FinalsReplay")
+}
+
+impl Settings {
+    pub fn path() -> PathBuf {
+        config_dir().join("settings.json")
+    }
+
+    pub fn load() -> Self {
+        Self::load_from(&Self::path())
+    }
+
+    pub fn load_from(p: &Path) -> Self {
+        std::fs::read_to_string(p)
+            .ok()
+            .and_then(|s| serde_json::from_str::<Settings>(&s).ok())
+            .map(|s| s.sanitized())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self) -> anyhow::Result<()> {
+        let p = Self::path();
+        if let Some(d) = p.parent() {
+            std::fs::create_dir_all(d)?;
+        }
+        crate::store::write_atomic(&p, serde_json::to_string_pretty(self)?.as_bytes())?;
+        Ok(())
+    }
+
+    pub fn sanitized(mut self) -> Self {
+        self.storage_cap_gb = self.storage_cap_gb.clamp(2.0, 10_000.0);
+        self.diagnostics_cap_gb = self.diagnostics_cap_gb.clamp(0.2, 100.0);
+        self.chunk_seconds = self.chunk_seconds.clamp(30, 600);
+        if self.engine_default < ENGINE_DEFAULT {
+            self.capture_engine = CaptureEngine::Hardware;
+            self.engine_default = ENGINE_DEFAULT;
+        }
+        self.lead_in_s = if self.lead_in_s.is_finite() { self.lead_in_s.clamp(0.0, 30.0) } else { 5.0 };
+        // v0.1 defaulted to "Discovery.exe", but the game runs as Discovery-d.exe.
+        if self.game_process.trim().is_empty() || self.game_process.trim().eq_ignore_ascii_case("Discovery.exe") {
+            self.game_process = DEFAULT_GAME_PROCESS.into();
+        }
+        self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Max stays within H.264 level 5.2 (1440p120 is 1.73M macroblocks/s of
+    /// its 2.07M; the encoder picks the level) and the per-hour estimate
+    /// matches the UI's.
+    #[test]
+    fn max_quality_preset() {
+        let p = Quality::Max.preset();
+        assert_eq!((p.height, p.fps), (1440, 120));
+        let mbs = (2560 / 16) * (1440 / 16) * p.fps;
+        assert!(mbs <= 2_073_600);
+        assert!((Quality::Max.gb_per_hour() - 18.1).abs() < 0.1);
+        let q: Quality = serde_json::from_str("\"max\"").unwrap();
+        assert_eq!(q, Quality::Max);
+    }
+
+    /// A new install shows setup and starts with Windows; settings saved
+    /// before either existed skip setup and don't opt in to autostart.
+    #[test]
+    fn first_run_and_autostart_defaults() {
+        let fresh = Settings::default();
+        assert!(!fresh.setup_done);
+        assert!(fresh.start_with_windows);
+        let old: Settings = serde_json::from_str(r#"{"player_name":"X","quality":"low"}"#).unwrap();
+        assert!(old.setup_done);
+        assert!(!old.start_with_windows);
+        let round: Settings = serde_json::from_str(&serde_json::to_string(&fresh).unwrap()).unwrap();
+        assert!(!round.setup_done && round.start_with_windows);
+    }
+
+    /// Hardware is the default; settings saved while Standard was move to
+    /// it once, and a later choice of Standard stays.
+    #[test]
+    fn hardware_is_the_default_engine() {
+        assert_eq!(Settings::default().capture_engine, CaptureEngine::Hardware);
+        let old: Settings = serde_json::from_str(r#"{"capture_engine":"standard"}"#).unwrap();
+        assert_eq!(old.sanitized().capture_engine, CaptureEngine::Hardware);
+        let chosen: Settings = serde_json::from_str(r#"{"capture_engine":"standard","engine_default":1}"#).unwrap();
+        assert_eq!(chosen.sanitized().capture_engine, CaptureEngine::Standard);
+    }
+
+    #[test]
+    fn record_filter_picks_modes() {
+        let mut s = Settings::default();
+        assert!(s.wants_mode(Some("Quick Cash")) && s.wants_mode(None));
+        s.record_filter = RecordFilter::Ranked;
+        assert!(s.wants_mode(Some("Ranked")) && !s.wants_mode(Some("Quick Cash")));
+        assert!(s.wants_mode(None), "unknown mode: keep recording until it's read");
+        s.record_filter = RecordFilter::Custom;
+        s.record_modes = vec!["Quick Cash".into()];
+        assert!(s.wants_mode(Some("Quick Cash")) && !s.wants_mode(Some("Ranked")) && !s.wants_mode(Some("Bank It")));
+    }
+}

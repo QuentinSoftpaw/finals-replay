@@ -1,0 +1,18 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "devtest",
+      "runtimeExecutable": "python",
+      "runtimeArgs": ["devtest/range_server.py", "8765", "."],
+      "port": 8765
+    },
+    {
+      "name": "devtest-alt",
+      "runtimeExecutable": "python",
+      "runtimeArgs": ["devtest/range_server.py", "8767", "."],
+      "port": 8767,
+      "autoPort": false
+    }
+  ]
+}

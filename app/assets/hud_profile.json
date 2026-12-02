@@ -1,0 +1,333 @@
+{
+  "version": 1,
+  "notes": "Regions are [x, y, w, h] as fractions of the game frame. Patterns are case-insensitive regexes matched against uppercased OCR text. Tuned against real 1080p captures (Quick Cash, 2026-11-26).",
+  "name_similarity": 0.78,
+  "regions": {
+    "killfeed": {
+      "rect": [
+        0.62,
+        0.014,
+        0.38,
+        0.156
+      ],
+      "scale": 2.0,
+      "every_ms": 340
+    },
+    "center": {
+      "rect": [
+        0.22,
+        0.3,
+        0.56,
+        0.52
+      ],
+      "scale": 1.5,
+      "every_ms": 340
+    },
+    "top": {
+      "rect": [
+        0.3,
+        0.0,
+        0.4,
+        0.11
+      ],
+      "scale": 2.0,
+      "every_ms": 1000
+    },
+    "full": {
+      "rect": [
+        0.0,
+        0.0,
+        1.0,
+        1.0
+      ],
+      "scale": 1.0,
+      "every_ms": 1000,
+      "boost_ms": 340
+    },
+    "chat": {
+      "rect": [
+        0.0,
+        0.55,
+        0.36,
+        0.33
+      ],
+      "scale": 1.5,
+      "every_ms": 1000
+    },
+    "sb_rs": {
+      "rect": [
+        0.2,
+        0.15,
+        0.055,
+        0.62
+      ],
+      "scale": 2.0,
+      "every_ms": 1000,
+      "boost_ms": 500
+    },
+    "sb_rows": {
+      "rect": [
+        0.0,
+        0.15,
+        1.0,
+        0.7
+      ],
+      "scale": 2.0,
+      "every_ms": 1000,
+      "boost_ms": 500
+    }
+  },
+  "rules": {
+    "elim_popup": [
+      "^ELIMINATED\\b",
+      "^ELIMINATION\\b",
+      "\\bYOU ELIMINATED\\b"
+    ],
+    "elim_popup_exclude": [
+      "\\bELIMINATED BY\\b",
+      "\\bYOU WERE ELIMINATED\\b",
+      "\\bYOU HAVE BEEN ELIMINATED\\b",
+      "\\bTEAM ELIMINATED\\b",
+      "\\bELIMINATED FROM\\b"
+    ],
+    "elim_popup_regions": [
+      "center"
+    ],
+    "assist_popup": [
+      "\\bASSIST\\b"
+    ],
+    "revive_popup": [
+      "\\bYOU REVIVED\\b",
+      "^REVIVED\\b",
+      "\\bREVIVE COMPLETE\\b"
+    ],
+    "revive_popup_exclude": [
+      "\\bREVIVED BY\\b",
+      "\\bBEING REVIVED\\b"
+    ],
+    "death_screen": [
+      "\\bELIMINATED BY\\b",
+      "\\bYOU WERE ELIMINATED\\b",
+      "\\bYOU HAVE BEEN ELIMINATED\\b",
+      "\\bRESPAWN(ING)?\\s+IN\\b",
+      "\\bWAITING FOR (A )?REVIVE\\b",
+      "\\bHOLD .* TO RESPAWN\\b",
+      "\\bKILLED BY\\b",
+      "\\bGETTING REVIVED\\b",
+      "\\bR[EF]SPAWN ?AVAI",
+      "\\bWAIT ?F[O0]R ?R[EF]VIV"
+    ],
+    "death_screen_regions": [
+      "center",
+      "full"
+    ],
+    "death_killer_pattern": "(?:ELIMINATED|KILLED) BY\\s+(.+)$",
+    "match_timer": "^\\s*\\d{1,2}\\s*[:.]\\s*\\d{2}\\s*$",
+    "match_timer_regions": [
+      "top"
+    ],
+    "round_banner": [
+      "\\bROUND\\s*([1-9])\\b",
+      "\\b(FINAL ROUND)\\b",
+      "\\b(SEMI.?FINALS?)\\b",
+      "\\b(QUARTER.?FINALS?)\\b",
+      "\\b(GRAND FINAL)\\b"
+    ],
+    "tournament_mode": [
+      "\\bWORLD TOUR\\b",
+      "\\bRANKED\\b",
+      "\\bTOURNAMENT\\b"
+    ],
+    "other_mode": [
+      "\\bQUICK ?CA[S5]H\\b",
+      "\\bBANK ?IT\\b",
+      "\\bPOWER ?SHIFT\\b",
+      "\\bTEAM DEATHMATCH\\b",
+      "\\bTERMINAL ATTACK\\b",
+      "\\bHEAD ?2 ?HEAD\\b",
+      "\\bPOINT ?BREAK\\b",
+      "\\bPRACTICE RANGE\\b"
+    ],
+    "match_end_victory": [
+      "\\bVICTORY\\b",
+      "\\bCHAMPIONS?\\b",
+      "\\bYOU WON\\b",
+      "\\bYOUR TEAM WON\\b",
+      "^WINNERS?(\\s|!|$)"
+    ],
+    "match_end_out": [
+      "\\bTEAM ELIMINATED\\b",
+      "\\bELIMINATED FROM\\b",
+      "\\bYOUR TEAM (HAS BEEN|WAS) ELIMINATED\\b",
+      "\\bDEFEAT\\b",
+      "^DEFEATED(\\s|!|$)",
+      "\\bYOU LOST\\b"
+    ],
+    "match_end_advance": [
+      "\\bQUALIFIED\\b",
+      "\\bADVANC(ED|ING)\\b",
+      "\\bNEXT ROUND\\b",
+      "\\bMOVING ON\\b"
+    ],
+    "match_end_generic": [
+      "\\bMATCH SUMMARY\\b",
+      "\\bMATCH (OVER|COMPLETE)\\b",
+      "\\bGAME OVER\\b",
+      "\\bROUND (OVER|COMPLETE)\\b"
+    ],
+    "match_end_regions": [
+      "center",
+      "full"
+    ],
+    "menu_keywords": [
+      "HOME",
+      "MODES",
+      "CONTESTANTS",
+      "EQUIPMENT",
+      "SPONSOR",
+      "BATTLE PASS",
+      "STORE",
+      "ACADEMY",
+      "DAILY CONTRACTS",
+      "CHANGE GAME MODE",
+      "EDIT CONTESTANT",
+      "EXPRESSIONS",
+      "ANNOUNCEMENT",
+      "SPONSORS"
+    ],
+    "menu_min_hits": 4,
+    "scoreboard_headers": [
+      {
+        "stat": "elims",
+        "aliases": [
+          "ELIMS",
+          "ELIMINATIONS",
+          "ELIM",
+          "E"
+        ]
+      },
+      {
+        "stat": "assists",
+        "aliases": [
+          "ASSISTS",
+          "ASSIST",
+          "A"
+        ]
+      },
+      {
+        "stat": "deaths",
+        "aliases": [
+          "DEATHS",
+          "DEATH",
+          "D"
+        ]
+      },
+      {
+        "stat": "revives",
+        "aliases": [
+          "REVIVES",
+          "REVIVE",
+          "R"
+        ]
+      },
+      {
+        "stat": "combat",
+        "aliases": [
+          "COMBAT",
+          "COMBA",
+          "OMBAT",
+          "C0MBAT"
+        ]
+      },
+      {
+        "stat": "support",
+        "aliases": [
+          "SUPPORT",
+          "PPORT",
+          "UPPORT",
+          "SUPPOR",
+          "SUPP0RT",
+          "SUPPORI"
+        ]
+      },
+      {
+        "stat": "objective",
+        "aliases": [
+          "OBJECTIVE",
+          "OBJECTIV",
+          "BJECTIVE",
+          "OBJECTWE",
+          "0BJECTIVE"
+        ]
+      }
+    ],
+    "scoreboard_min_headers": 3,
+    "single_letter_headers_need_full_words": 2,
+    "cash_pattern": "\\$\\s?([0-9OoIl][0-9OoIl,. ]{0,9})",
+    "scoreboard_anchors": [
+      "COMBAT",
+      "SUPPORT",
+      "OBJECTIVE"
+    ],
+    "scoreboard_columns": {
+      "elims": 0.4635,
+      "assists": 0.501,
+      "deaths": 0.538,
+      "revives": 0.576,
+      "combat": 0.683,
+      "support": 0.782,
+      "objective": 0.882
+    },
+    "chat_left": [
+      "\\bHAS LEFT( THE (GAME|MATCH))?\\b",
+      "\\bLEFT THE (GAME|MATCH)\\b",
+      "\\bDISCONNECTED\\b",
+      "\\bABANDONED( THE (GAME|MATCH))?\\b"
+    ],
+    "chat_joined": [
+      "\\bHAS JOINED( THE (GAME|MATCH))?\\b",
+      "\\bJOINED THE (GAME|MATCH)\\b",
+      "\\bRECONNECTED\\b"
+    ],
+    "chat_regions": [
+      "chat"
+    ],
+    "own_team_wipe": [
+      "\\bT[EF]AM ?R[EF]SPAWN"
+    ],
+    "maps": [
+      "Monaco",
+      "Seoul",
+      "Skyway Stadium",
+      "Las Vegas",
+      "Las Vegas Stadium",
+      "SYS$HORIZON",
+      "Kyoto 1568",
+      "Bernal",
+      "Fortune Stadium",
+      "Nozomi Citadel",
+      "Galaxy Estates",
+      "Fangwai City",
+      "Starlight Hollow",
+      "PEACE Center"
+    ],
+    "team_names": [
+      "The Big Splash",
+      "The Boundless",
+      "The High Notes",
+      "The Jet Setters",
+      "The Kingfish",
+      "The Live Wires",
+      "The Mighty",
+      "The Overdogs",
+      "The Powerhouses",
+      "The Retros",
+      "The Shock & Awe",
+      "The Socialites",
+      "The Steamrollers",
+      "The Tough Shells",
+      "The Ultra-Rares",
+      "The Vogues"
+    ]
+  }
+}
