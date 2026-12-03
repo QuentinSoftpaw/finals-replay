@@ -108,6 +108,9 @@ pub struct Settings {
     /// before it existed count as set up.
     #[serde(default = "yes")]
     pub setup_done: bool,
+    /// Look for a newer release on GitHub now and then.
+    #[serde(default = "yes")]
+    pub check_updates: bool,
 }
 
 fn yes() -> bool {
@@ -152,6 +155,7 @@ impl Default for Settings {
             record_modes: vec!["Ranked".into(), "World Tour".into()],
             start_with_windows: true,
             setup_done: false,
+            check_updates: true,
         }
     }
 }
@@ -242,6 +246,7 @@ mod tests {
         assert!(!old.start_with_windows);
         let round: Settings = serde_json::from_str(&serde_json::to_string(&fresh).unwrap()).unwrap();
         assert!(!round.setup_done && round.start_with_windows);
+        assert!(fresh.check_updates && old.check_updates);
     }
 
     /// Hardware is the default; settings saved while Standard was move to

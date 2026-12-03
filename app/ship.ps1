@@ -19,6 +19,12 @@ foreach ($f in @(@("finals-replay.exe", "Finals Replay.exe"), @("hud-replay.exe"
     try { Copy-Item "target\release\$($f[0])" (Join-Path $PSScriptRoot "..\dist\$($f[1])") -Force -ErrorAction Stop } catch { Write-Host "dist\$($f[1]) in use; left as is" }
 }
 if ($Installer) {
+    # The installer is signed for the in-app updater (key kept outside the repo).
+    $key = Join-Path $env:USERPROFILE ".tauri\finals-replay.key"
+    if (-not $env:TAURI_SIGNING_PRIVATE_KEY) {
+        if (-not (Test-Path $key)) { throw "no update signing key at $key" }
+        $env:TAURI_SIGNING_PRIVATE_KEY = Get-Content $key -Raw
+    }
     $ErrorActionPreference = "Continue"
     cargo tauri build 2>&1 | ForEach-Object { "$_" } | Select-String "^(error|warning: unused)|Finished .* bundle"
     if ($LASTEXITCODE -ne 0) { throw "installer build failed" }

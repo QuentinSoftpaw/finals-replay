@@ -853,6 +853,14 @@ h2 { font-size: 17px; letter-spacing: .6px; }
 .page .kofi svg { width: 19px; height: 19px; }
 
 /* First-run setup. */
+.update-btn { display: inline-flex; align-items: center; gap: 5px; margin-right: 8px; height: 26px; padding: 3px 11px 3px 8px; border-radius: 13px; border: 1px solid var(--fin); background: transparent; color: #fff; font-family: var(--font-display); font-style: italic; font-weight: 800; font-size: 14px; letter-spacing: .4px; cursor: pointer; transition: background .12s; }
+.update-btn[hidden] { display: none; }
+.update-btn svg { width: 15px; height: 15px; }
+.update-btn:hover { background: var(--fin); }
+.update-btn.busy { cursor: default; background: transparent; }
+.update-notes { max-height: 260px; overflow: auto; white-space: pre-wrap; margin: 0 0 4px; padding: 12px 14px; background: var(--panel-2); border: 1px solid var(--line); border-radius: 6px; font-size: 13px; line-height: 1.5; }
+.update-dlg h1 { margin-bottom: 4px; }
+.update-dlg .from { margin-bottom: 14px; }
 .setup-back { position: fixed; inset: 0; z-index: 80; background: rgba(10,9,12,.72); display: grid; place-items: center; animation: su-in .18s ease-out; }
 .setup-back.out { opacity: 0; transition: opacity .18s; }
 .setup { width: min(640px, calc(100vw - 48px)); background: var(--panel); border: 1px solid var(--line); border-top: 3px solid var(--fin); border-radius: var(--radius); padding: 22px 24px 18px; box-shadow: 0 24px 60px rgba(0,0,0,.5); }

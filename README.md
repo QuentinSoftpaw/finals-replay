@@ -68,6 +68,10 @@ With **Start with Windows** on (the default), the app launches hidden in the
 tray at sign-in, so nothing needs opening before a game. It can be turned off in
 Settings, or in Windows' Startup apps. Uninstall from Settings → Apps.
 
+New versions show as an **Update** button in the top bar. One click downloads
+the signed installer, closes the app cleanly and starts the new version. It
+waits while a game is being recorded, and checking can be turned off in Settings.
+
 Requires Windows 11 (Windows 10 is untested) with the English language pack (for Windows' built-in
 text recognition) and WebView2 (included with Windows 11).
 
@@ -80,6 +84,7 @@ text recognition) and WebView2 (included with Windows 11).
 | Storage limit | 40 GB | |
 | Recordings folder | `%USERPROFILE%\Videos\Finals Replay` | |
 | Game audio | On | System audio (no microphone) |
+| Check for new versions | On | Asks GitHub for the latest release at launch and every 6 hours |
 | Capture engine | Hardware | Standard is the fallback, and is used automatically if Hardware fails |
 
 ## How it works
@@ -124,9 +129,13 @@ This produces `app\target\release\finals-replay.exe` (runs portable) and the
 side-by-side build in `dist\builds\<time>\`; add `-Installer` to build the
 installer too (needs the Tauri CLI: `cargo install tauri-cli --version "^2"`).
 
-Releases: pushing a version tag (`git tag v0.1.0`, then `git push origin v0.1.0`)
-builds the installer on GitHub Actions and attaches it to a draft release,
-ready to review and publish.
+Releases: bump the version in `app/Cargo.toml` and `app/tauri.conf.json`, then
+push a matching tag (`git tag v0.3.0`, then `git push origin v0.3.0`). GitHub
+Actions builds the installer, signs it for the updater and attaches it with
+`latest.json` to a draft release. Installed apps are offered the update once the
+release is published. Signing needs the private key: locally at
+`%USERPROFILE%\.tauri\finals-replay.key`, and on GitHub as the
+`TAURI_SIGNING_PRIVATE_KEY` repository secret.
 
 Tests: `cargo test --lib` in `app`.
 

@@ -1959,6 +1959,10 @@ async function renderSettings() {
       <div><label class="switch"><input type="checkbox" id="f-startup" ${s.start_with_windows ? "checked" : ""}/> <span>Start with Windows, in the tray</span></label>
         </div>
 
+      <label class="k">Updates</label>
+      <div><div class="row"><label class="switch"><input type="checkbox" id="f-updates" ${s.check_updates !== false ? "checked" : ""}/> <span>Check for new versions</span></label><span class="spacer"></span><span class="sub" id="f-version"></span><button class="btn small ghost" id="check-update">Check now</button></div>
+        </div>
+
       <label class="k">Window</label>
       <div><label class="switch"><input type="checkbox" id="f-tray" ${s.close_to_tray ? "checked" : ""}/> <span>Closing the window keeps recording in the tray, and reopens on your last game when THE FINALS closes (best for game performance)</span></label>
         </div>
@@ -1992,14 +1996,66 @@ async function renderSettings() {
   $("#open-dir").onclick = () => invoke("open_path", { path: $("#f-dir").value });
   $("#open-cfg").onclick = () => invoke("open_config_dir");
   $("#kofi-full").onclick = () => invoke("open_support").catch(() => {});
+  invoke("app_version").then((v) => { if (v && $("#f-version")) $("#f-version").textContent = `Version ${v}`; }).catch(() => {});
+  $("#check-update").onclick = async (e) => {
+    const b = e.currentTarget; b.disabled = true;
+    try { const u = await invoke("check_update"); setUpdate(u); if (u) showUpdate(); else toast("Finals Replay is up to date."); }
+    catch (err) { toast(esc(err)); }
+    b.disabled = false;
+  };
   $("#run-overhead").onclick = async () => {
     try { await invoke("start_overhead_test"); toast("Measuring overhead for the next 11 minutes."); } catch (err) { toast(esc(err)); }
   };
   $("#save").onclick = async () => {
-    const next = { ...s, player_name: $("#f-name").value.trim(), quality, storage_cap_gb: Number($("#f-cap").value) || 40, recordings_dir: $("#f-dir").value.trim(), record_audio: $("#f-audio").checked, diagnostics: $("#f-diag").checked, close_to_tray: $("#f-tray").checked, start_with_windows: $("#f-startup").checked, top500: $("#f-top500").checked, lead_in_s: Math.max(0, Math.min(30, Number($("#f-lead").value) || 0)), game_process: $("#f-proc").value.trim() || "Discovery*.exe", chunk_seconds: Number($("#f-chunk").value) || 120, capture_engine: $("#f-engine").value, record_filter: recordFilter, record_modes: $$("#f-modes input:checked").map((i) => i.value) };
+    const next = { ...s, player_name: $("#f-name").value.trim(), quality, storage_cap_gb: Number($("#f-cap").value) || 40, recordings_dir: $("#f-dir").value.trim(), record_audio: $("#f-audio").checked, diagnostics: $("#f-diag").checked, close_to_tray: $("#f-tray").checked, start_with_windows: $("#f-startup").checked, check_updates: $("#f-updates").checked, top500: $("#f-top500").checked, lead_in_s: Math.max(0, Math.min(30, Number($("#f-lead").value) || 0)), game_process: $("#f-proc").value.trim() || "Discovery*.exe", chunk_seconds: Number($("#f-chunk").value) || 120, capture_engine: $("#f-engine").value, record_filter: recordFilter, record_modes: $$("#f-modes input:checked").map((i) => i.value) };
     try { state.settings = await invoke("save_settings", { settings: next }); $("#saved").textContent = "Saved"; setTimeout(() => ($("#saved").textContent = ""), 2000); }
     catch (e) { $("#saved").textContent = String(e); }
   };
+}
+
+// ------------------------------------------------------------- updates
+// A newer release shows as a button in the top bar; it opens the release's
+// notes and installs it (the app closes and the new version starts).
+function setUpdate(u) {
+  state.update = u || null;
+  renderUpdateBtn();
+}
+function renderUpdateBtn() {
+  const b = $("#update-btn"); if (!b) return;
+  const u = state.update, p = state.updateP;
+  b.hidden = !u;
+  if (!u) return;
+  b.classList.toggle("busy", p != null);
+  b.querySelector("span").textContent = p != null ? `Updating ${Math.round(p * 100)}%` : `Update ${u.version}`;
+  b.title = `Finals Replay ${u.version}`;
+}
+function showUpdate() {
+  const u = state.update; if (!u || $(".update-dlg")) return;
+  const el = document.createElement("div");
+  el.className = "setup-back";
+  el.innerHTML = `<div class="setup update-dlg" role="dialog" aria-modal="true" aria-labelledby="upd-title">
+    <h1 id="upd-title">Finals Replay ${esc(u.version)}</h1>
+    <div class="sub from">Installed: ${esc(u.current)}</div>
+    ${u.notes && u.notes.trim() ? `<div class="update-notes">${esc(u.notes.trim())}</div>` : ""}
+    <div class="row setup-actions"><button class="btn ghost" id="upd-notes">Release notes</button><span class="spacer"></span><button class="btn ghost" id="upd-later">Later</button><button class="btn primary" id="upd-go">Update now</button></div>
+  </div>`;
+  document.body.appendChild(el);
+  const close = () => { el.classList.add("out"); setTimeout(() => el.parentNode && el.parentNode.removeChild(el), 180); };
+  const go = $("#upd-go");
+  const busy = () => { const p = state.updateP; go.disabled = p != null; go.textContent = p == null ? "Update now" : p >= 1 ? "Restarting…" : `Downloading ${Math.round(p * 100)}%`; };
+  showUpdate.refresh = () => { if (go.isConnected) busy(); };
+  busy();
+  $("#upd-notes").onclick = () => invoke("open_release_notes", { version: u.version }).catch(() => {});
+  $("#upd-later").onclick = close;
+  el.addEventListener("keydown", (e) => { if (e.key === "Escape") close(); });
+  el.addEventListener("click", (e) => { if (e.target === el && state.updateP == null) close(); });
+  go.onclick = async () => {
+    state.updateP = 0; busy(); renderUpdateBtn();
+    try { await invoke("install_update"); state.updateP = 1; }
+    catch (err) { state.updateP = null; toast(esc(err)); }
+    busy(); renderUpdateBtn();
+  };
+  setTimeout(() => go.focus(), 50);
 }
 
 // ------------------------------------------------------------- first-run setup
@@ -2066,6 +2122,9 @@ async function boot() {
   route();
   if (state.settings && state.settings.setup_done === false) showSetup();
   invoke("take_open_game").then((id) => { if (id) location.hash = `#/game/${encodeURIComponent(id)}`; }).catch(() => {});
+  invoke("get_update").then(setUpdate).catch(() => {});
+  listen("update-available", (e) => setUpdate(e.payload));
+  listen("update-progress", (e) => { if (state.updateP == null) return; state.updateP = e.payload; renderUpdateBtn(); showUpdate.refresh?.(); });
   // While tucked away in the tray, keep the status but draw nothing.
   listen("status", (e) => { state.status = e.payload; if (!document.hidden) { renderPill(); updateDashboardLive(); } });
   document.addEventListener("visibilitychange", () => { if (!document.hidden) { renderPill(); updateDashboardLive(); } });
@@ -2132,7 +2191,7 @@ var MockBackend = (() => {
     { id: "2026-11-26_09-30-00", started_ms: s0 - 2 * 3600e3, ended_ms: s0 - 2 * 3600e3 + 31 * 60e3, mode: "Ranked", tournament: true, result: "victory", matches: 3, totals: st(14, 6, 5, 3, true, 41000), footage_deleted: false, footage_bytes: 9.1e8, ranked: rk(1, 120), map: "Kyoto 1568" },
     { id: "2026-11-26_08-50-00", started_ms: s0 - 3 * 3600e3, ended_ms: s0 - 3 * 3600e3 + 18 * 60e3, mode: "Ranked", tournament: true, result: "out", matches: 2, totals: st(6, 7, 1, 0, true, 9000), footage_deleted: false, footage_bytes: 5.2e8, ranked: rk(3, null), map: "Seoul" },
     { id: "2026-11-25_20-00-00", started_ms: now - 30 * 3600e3, ended_ms: now - 30 * 3600e3 + 14 * 60e3, mode: "Quick Cash", tournament: false, result: "victory", matches: 1, totals: st(9, 3, 4, 2, true, 7000), footage_deleted: true, footage_bytes: 0 }];
-  let settings = { player_name: "", quality: "low", record_audio: true, recordings_dir: "C:\\Users\\you\\Videos\\Finals Replay", storage_cap_gb: 40, game_process: "Discovery*.exe", diagnostics: true, diagnostics_cap_gb: 3, chunk_seconds: 120, close_to_tray: true, start_with_windows: true, setup_done: !new URLSearchParams(location.search).has("setup") };
+  let settings = { player_name: "", quality: "low", record_audio: true, recordings_dir: "C:\\Users\\you\\Videos\\Finals Replay", storage_cap_gb: 40, game_process: "Discovery*.exe", diagnostics: true, diagnostics_cap_gb: 3, chunk_seconds: 120, close_to_tray: true, start_with_windows: true, check_updates: true, setup_done: !new URLSearchParams(location.search).has("setup") };
   const status = { game_running: true, capturing: true, recording: true, phase: "in_match", errors: [], footage_gb: 3.4, cap_gb: 40, frames_encoded: 1000, perf: { engine: "hardware", frames: 3600, cb_avg_us: 210, cb_max_us: 1900, wait_avg_us: 0, wait_max_us: 0, queue_avg: 0.4, queue_max: 3, duplicated: 0, dropped: 0 }, engine_fallback: false, ocr_ms: 22, ocr_ok: true, player_name_missing: true, diagnostics: true, last_frame_age_ms: 30, profile_warning: null,
     live: { id: "live", started_ms: now - 9 * 60e3, mode: "World Tour", tournament: true, matches: [{ label: "Round 1", ended: true, stats: st(3, 1, 1, 0, true, 12000) }, { label: "Round 2", ended: false, stats: st(1, 0, 0, 1, false, null) }], totals: st(4, 1, 1, 1, true, 12000), recent: [[now - 60e3, "elim", "VICTIM99"], [now - 200e3, "death", "BADGUY"]] } };
   return {
@@ -2142,6 +2201,14 @@ var MockBackend = (() => {
         case "save_settings": settings = args.settings; status.player_name_missing = !settings.player_name; return settings;
         case "get_status": return status;
         case "take_open_game": return null;
+        case "app_version": return "0.2.0";
+        case "get_update": case "check_update":
+          return new URLSearchParams(location.search).has("update") ? { version: "0.3.0", current: "0.2.0", notes: "- Update from inside the app\n- Faster exports" } : null;
+        case "install_update": {
+          let p = 0;
+          await new Promise((done) => { const t = setInterval(() => { p = Math.min(1, p + 0.25); (mockListeners["update-progress"] || []).forEach((cb) => cb({ payload: p })); if (p >= 1) { clearInterval(t); done(); } }, 300); });
+          return null;
+        }
         case "export_game": {
           let p = 0;
           const emit = (payload) => (mockListeners.export || []).forEach((cb) => cb({ payload }));
@@ -2209,6 +2276,7 @@ var MockBackend = (() => {
   b("w-max", () => win?.toggleMaximize());
   b("w-close", () => invoke("close_window").catch(() => win?.close()));
   b("kofi", () => invoke("open_support").catch(() => {}));
+  b("update-btn", () => { if (state.updateP == null) showUpdate(); });
   document.addEventListener("contextmenu", (e) => { if (!e.target.closest("input, textarea, [contenteditable]")) e.preventDefault(); });
   document.addEventListener("keydown", (e) => {
     const k = e.key.toLowerCase();

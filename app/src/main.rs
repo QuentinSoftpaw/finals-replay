@@ -12,6 +12,7 @@ use serde::Serialize;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
+use tauri_plugin_updater::UpdaterExt;
 
 struct AppState {
     settings: Mutex<Settings>,
@@ -20,6 +21,9 @@ struct AppState {
     open_game: Mutex<Option<String>>,
     /// The game being exported to a single video, if any.
     exporting: Arc<Mutex<Option<String>>>,
+    /// A newer release, once a check has found one.
+    update: Mutex<Option<UpdateInfo>>,
+    updating: std::sync::atomic::AtomicBool,
 }
 
 impl AppState {
@@ -464,6 +468,114 @@ fn reveal_file(path: String) -> Result<(), String> {
     Ok(())
 }
 
+// ---------------------------------------------------------------- updates
+
+#[derive(Clone, Serialize)]
+struct UpdateInfo {
+    version: String,
+    current: String,
+    notes: String,
+}
+
+/// Asks GitHub for the latest release; tells the window when it's newer.
+async fn find_update(app: &AppHandle) -> Result<Option<UpdateInfo>, String> {
+    let found = app.updater().map_err(|e| e.to_string())?.check().await.map_err(|e| format!("Couldn't check for updates: {e}"))?;
+    let info = found.map(|u| UpdateInfo { version: u.version.clone(), current: u.current_version.clone(), notes: u.body.clone().unwrap_or_default() });
+    *app.state::<AppState>().update.lock() = info.clone();
+    if let Some(i) = &info {
+        log::info!("update available: {} -> {}", i.current, i.version);
+        let _ = app.emit("update-available", i);
+    }
+    Ok(info)
+}
+
+/// Looks shortly after launch, then every few hours, while the setting is on.
+fn watch_for_updates(app: AppHandle) {
+    use finals_core::updates::{CHECK_EVERY_S, FIRST_CHECK_AFTER_S};
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(FIRST_CHECK_AFTER_S));
+        loop {
+            let on = app.state::<AppState>().settings.lock().check_updates;
+            if on && let Err(e) = tauri::async_runtime::block_on(find_update(&app)) {
+                log::warn!("{e}");
+            }
+            std::thread::sleep(std::time::Duration::from_secs(CHECK_EVERY_S));
+        }
+    });
+}
+
+#[tauri::command]
+fn app_version() -> &'static str {
+    env!("CARGO_PKG_VERSION")
+}
+
+#[tauri::command]
+fn get_update(state: State<AppState>) -> Option<UpdateInfo> {
+    state.update.lock().clone()
+}
+
+#[tauri::command]
+async fn check_update(app: AppHandle) -> Result<Option<UpdateInfo>, String> {
+    find_update(&app).await
+}
+
+/// Downloads the new installer (its signature is checked), then closes the
+/// app cleanly and runs it; the new version starts when it's done.
+#[tauri::command]
+async fn install_update(app: AppHandle) -> Result<(), String> {
+    use std::sync::atomic::Ordering;
+    let guard = |app: &AppHandle| finals_core::updates::can_install(app.state::<AppState>().engine.status.lock().as_ref());
+    guard(&app)?;
+    let st = app.state::<AppState>();
+    if st.updating.swap(true, Ordering::SeqCst) {
+        return Err("Already updating.".into());
+    }
+    let res = async {
+        let tx = st.engine.tx.clone();
+        let updater = app
+            .updater_builder()
+            .on_before_exit(move || {
+                let _ = std::fs::write(finals_core::updates::marker_path(), b"");
+                let _ = tx.send(Command::Shutdown);
+                // Same grace as Quit: the engine finalises the running chunk.
+                std::thread::sleep(std::time::Duration::from_millis(2500));
+            })
+            .build()
+            .map_err(|e| e.to_string())?;
+        let Some(update) = updater.check().await.map_err(|e| format!("Couldn't check for updates: {e}"))? else {
+            return Err("Already up to date.".to_string());
+        };
+        let (mut got, h) = (0usize, app.clone());
+        let bytes = update
+            .download(
+                |n, total| {
+                    got += n;
+                    if let Some(t) = total.filter(|t| *t > 0) {
+                        let _ = h.emit("update-progress", (got as f64 / t as f64).min(1.0));
+                    }
+                },
+                || {},
+            )
+            .await
+            .map_err(|e| format!("Download failed: {e}"))?;
+        // A game may have started during the download.
+        guard(&app)?;
+        log::info!("installing {}", update.version);
+        update.install(bytes).map_err(|e| format!("Couldn't start the installer: {e}"))
+    }
+    .await;
+    st.updating.store(false, Ordering::SeqCst);
+    res
+}
+
+/// Opens a release's page on GitHub (only ever a version from the update check).
+#[tauri::command]
+fn open_release_notes(version: String) -> Result<(), String> {
+    let url = finals_core::updates::release_url(&version).ok_or("not a version")?;
+    std::process::Command::new("explorer").arg(url).spawn().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 fn single_instance() -> bool {
     use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
     use windows::Win32::System::Threading::CreateMutexW;
@@ -550,9 +662,13 @@ fn main() {
         log::warn!("start with Windows: {e}");
     }
     // From the Run entry: stay in the tray (setup still shows on a first run).
-    let tray_start = finals_core::autostart::started_in_tray(std::env::args()) && settings.setup_done;
+    // After an update the new version opens its window, even if the old one
+    // was started from the Run entry.
+    let after_update = finals_core::updates::take_marker();
+    let tray_start = finals_core::autostart::started_in_tray(std::env::args()) && settings.setup_done && !after_update;
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .register_asynchronous_uri_scheme_protocol("media", |ctx, req, responder| {
             let root = ctx.app_handle().try_state::<AppState>().map(|s| s.settings.lock().recordings_dir.clone());
             std::thread::spawn(move || match root {
@@ -609,8 +725,9 @@ fn main() {
             if std::env::args().any(|a| a == "--overhead-test") {
                 let _ = eng.tx.send(Command::OverheadTest);
             }
-            app.manage(AppState { settings: Mutex::new(settings.clone()), engine: eng, open_game: Mutex::new(None), exporting: Arc::new(Mutex::new(None)) });
+            app.manage(AppState { settings: Mutex::new(settings.clone()), engine: eng, open_game: Mutex::new(None), exporting: Arc::new(Mutex::new(None)), update: Mutex::new(None), updating: Default::default() });
             listen_for_show(handle.clone());
+            watch_for_updates(handle.clone());
             if !tray_start {
                 show_main(&handle);
             }
@@ -685,7 +802,12 @@ fn main() {
             open_path,
             open_config_dir,
             open_support,
-            reveal_file
+            reveal_file,
+            app_version,
+            get_update,
+            check_update,
+            install_update,
+            open_release_notes
         ])
         .run(tauri::generate_context!())
         .expect("error while running Finals Replay");
