@@ -85,7 +85,7 @@ text recognition) and WebView2 (included with Windows 11).
 | Recordings folder | `%USERPROFILE%\Videos\Finals Replay` | |
 | Game audio | On | System audio (no microphone) |
 | Check for new versions | On | Asks GitHub for the latest release at launch and every 6 hours |
-| Capture engine | Hardware | Standard is the fallback, and is used automatically if Hardware fails |
+| Capture engine | Hardware | Standard is the fallback, and is used automatically if Hardware fails or its footage doesn't play back on your graphics card |
 
 ## How it works
 

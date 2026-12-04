@@ -225,6 +225,67 @@ pub fn format_table(r: &[ChunkHealth]) -> String {
     s
 }
 
+// ---------------------------------------------------------------- picture check
+// Some GPU encoders produce files whose frames never decode, or decode as
+// solid green (empty NV12). The timing checks above can't see that, so a
+// finished chunk can also be decoded in software and looked at.
+
+/// Share of a BGRA frame's pixels that are the green of an empty NV12 frame
+/// (no blue or red, mid green), sampled on a grid.
+pub fn green_share(bgra: &[u8], width: usize, height: usize) -> f32 {
+    let (mut green, mut n) = (0u32, 0u32);
+    for y in (0..height).step_by(8) {
+        for x in (0..width).step_by(8) {
+            let i = (y * width + x) * 4;
+            let Some(p) = bgra.get(i..i + 3) else { continue };
+            n += 1;
+            if p[0] < 24 && p[2] < 24 && (90..=180).contains(&p[1]) {
+                green += 1;
+            }
+        }
+    }
+    if n == 0 { 0.0 } else { green as f32 / n as f32 }
+}
+
+/// Judges decoded sample frames (BGRA with their size): Err says what's
+/// wrong. Black frames are fine (loading screens, fades); no frames, or
+/// every frame solid green, are not.
+pub fn picture_verdict(frames: &[(Vec<u8>, usize, usize)]) -> Result<(), String> {
+    if frames.is_empty() {
+        return Err("no frame could be decoded".into());
+    }
+    if frames.iter().all(|(f, w, h)| green_share(f, *w, *h) > 0.8) {
+        return Err("the picture is solid green".into());
+    }
+    Ok(())
+}
+
+/// Decodes a few frames spread through `path` and checks them.
+pub fn check_picture(path: &Path) -> Result<(), String> {
+    unsafe {
+        let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+    }
+    let mut r = crate::video::VideoReader::open(path).map_err(|e| format!("the file doesn't open for playback ({e:#})"))?;
+    let (w, h) = r.size();
+    let points: Vec<i64> = match r.duration_ms {
+        Some(d) if d > 3_000 => vec![d / 10, d / 2, d * 9 / 10],
+        _ => vec![0],
+    };
+    let mut frames = Vec::new();
+    for at in points {
+        let mut got = None;
+        r.sample(at, at + 3_000, i64::MAX / 4, &mut |_, img| {
+            got = Some(img.bgra);
+            Ok(false)
+        })
+        .map_err(|e| format!("frames don't decode ({e:#})"))?;
+        if let Some(f) = got {
+            frames.push((f, w as usize, h as usize));
+        }
+    }
+    picture_verdict(&frames)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -254,5 +315,86 @@ mod tests {
         assert!(h.ok(), "{h:?}");
         assert_eq!(h.keyframes, 5);
         assert!((h.keyframe_interval_avg_s - 2.0).abs() < 0.01);
+    }
+
+    fn frame(w: usize, h: usize, px: [u8; 4]) -> (Vec<u8>, usize, usize) {
+        (px.iter().copied().cycle().take(w * h * 4).collect(), w, h)
+    }
+
+    /// Solid green (empty NV12) or nothing decoded fails; black screens and
+    /// real pictures pass, and one good frame is enough.
+    #[test]
+    fn spots_unplayable_pictures() {
+        let green = frame(64, 64, [0, 135, 0, 255]);
+        let black = frame(64, 64, [0, 0, 0, 255]);
+        let game = frame(64, 64, [60, 90, 140, 255]);
+        assert!(picture_verdict(&[]).is_err());
+        assert!(picture_verdict(&[green.clone(), green.clone()]).is_err());
+        assert!(picture_verdict(&[black.clone(), black]).is_ok());
+        assert!(picture_verdict(&[green.clone(), game.clone()]).is_ok());
+        assert!(picture_verdict(&[game]).is_ok());
+        // Green grass in a real frame isn't empty NV12: it has red and blue.
+        assert!(picture_verdict(&[frame(64, 64, [40, 150, 60, 255])]).is_ok());
+    }
+
+    /// Writes a short H.264 MP4 whose every frame is one NV12 value.
+    fn write_nv12_mp4(path: &Path, y: u8, uv: u8) {
+        let (w, h, fps) = (320u32, 240u32, 30u32);
+        mf_start().unwrap();
+        unsafe {
+            let wr = MFCreateSinkWriterFromURL(&HSTRING::from(path.as_os_str()), None, None).unwrap();
+            let t = |sub: &windows::core::GUID| {
+                let t = MFCreateMediaType().unwrap();
+                t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).unwrap();
+                t.SetGUID(&MF_MT_SUBTYPE, sub).unwrap();
+                t.SetUINT64(&MF_MT_FRAME_SIZE, (w as u64) << 32 | h as u64).unwrap();
+                t.SetUINT64(&MF_MT_FRAME_RATE, (fps as u64) << 32 | 1).unwrap();
+                t.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, 1 << 32 | 1).unwrap();
+                t.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32).unwrap();
+                t
+            };
+            let out = t(&MFVideoFormat_H264);
+            out.SetUINT32(&MF_MT_AVG_BITRATE, 1_000_000).unwrap();
+            let s = wr.AddStream(&out).unwrap();
+            wr.SetInputMediaType(s, &t(&MFVideoFormat_NV12), None).unwrap();
+            wr.BeginWriting().unwrap();
+            let size = (w * h * 3 / 2) as usize;
+            for i in 0..(fps * 5) as i64 {
+                let buf = MFCreateMemoryBuffer(size as u32).unwrap();
+                let mut p = std::ptr::null_mut();
+                buf.Lock(&mut p, None, None).unwrap();
+                std::ptr::write_bytes(p, y, (w * h) as usize);
+                std::ptr::write_bytes(p.add((w * h) as usize), uv, size - (w * h) as usize);
+                buf.Unlock().unwrap();
+                buf.SetCurrentLength(size as u32).unwrap();
+                let smp = MFCreateSample().unwrap();
+                smp.AddBuffer(&buf).unwrap();
+                smp.SetSampleTime(i * 10_000_000 / fps as i64).unwrap();
+                smp.SetSampleDuration(10_000_000 / fps as i64).unwrap();
+                wr.WriteSample(s, &smp).unwrap();
+            }
+            wr.Finalize().unwrap();
+        }
+    }
+
+    /// End to end through a real file: an all-zero NV12 encode (what a
+    /// broken GPU path produces) is caught; an ordinary grey one passes.
+    #[test]
+    fn checks_real_files() {
+        let dir = std::env::temp_dir().join(format!("fr-picture-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (green, grey) = (dir.join("green.mp4"), dir.join("grey.mp4"));
+        write_nv12_mp4(&green, 0, 0);
+        write_nv12_mp4(&grey, 128, 128);
+        assert_eq!(check_picture(&green), Err("the picture is solid green".to_string()));
+        assert_eq!(check_picture(&grey), Ok(()));
+        // A file Windows wrote correctly: headers in avcC, frames length-prefixed.
+        let info = crate::mp4info::inspect(&grey);
+        assert!(info.error.is_none(), "{info:?}");
+        assert_eq!((info.codec.as_deref(), info.width, info.height), (Some("avc1"), 320, 240));
+        assert!(info.sps >= 1 && info.pps >= 1, "{info:?}");
+        assert_eq!(info.samples, 150);
+        assert!(info.first_nals.contains(&5) && !info.first_annexb, "{info:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

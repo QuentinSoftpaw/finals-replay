@@ -107,6 +107,56 @@ unsafe fn video_type(subtype: &GUID, w: u32, h: u32, fps: u32) -> Result<IMFMedi
     }
 }
 
+/// The transforms the sink writer put in front of the file for `stream`:
+/// each one's role and name, and the encoder's output headers.
+unsafe fn describe_chain(w: &IMFSinkWriter, stream: u32) -> String {
+    unsafe {
+        let Ok(ex) = w.cast::<IMFSinkWriterEx>() else { return "transforms unknown".into() };
+        let mut parts = Vec::new();
+        for i in 0..8u32 {
+            let mut cat = GUID::zeroed();
+            let mut t: Option<IMFTransform> = None;
+            if ex.GetTransformForStream(stream, i, Some(&mut cat), &mut t).is_err() {
+                break;
+            }
+            let Some(t) = t else { break };
+            let role = if cat == MFT_CATEGORY_VIDEO_ENCODER {
+                "encoder"
+            } else if cat == MFT_CATEGORY_VIDEO_PROCESSOR {
+                "processor"
+            } else {
+                "transform"
+            };
+            let attrs = t.GetAttributes().ok();
+            let name = attrs.as_ref().and_then(|a| attr_string(a, &MFT_FRIENDLY_NAME_Attribute)).unwrap_or_else(|| "unnamed".into());
+            let hw = attrs.as_ref().is_some_and(|a| a.GetStringLength(&MFT_ENUM_HARDWARE_URL_Attribute).is_ok());
+            let mut d = format!("{role} \"{name}\"{}", if hw { " (hardware)" } else { "" });
+            if role == "encoder" {
+                match t.GetOutputCurrentType(0) {
+                    Ok(o) => {
+                        let seq = o.GetBlobSize(&MF_MT_MPEG_SEQUENCE_HEADER).unwrap_or(0);
+                        let prof = o.GetUINT32(&MF_MT_MPEG2_PROFILE).map(|v| v.to_string()).unwrap_or("?".into());
+                        let lvl = o.GetUINT32(&MF_MT_MPEG2_LEVEL).map(|v| v.to_string()).unwrap_or("?".into());
+                        d += &format!(", output profile {prof} level {lvl}, sequence header {seq} bytes");
+                    }
+                    Err(e) => d += &format!(", output type unavailable ({e})"),
+                }
+            }
+            parts.push(d);
+        }
+        if parts.is_empty() { "no transforms reported".into() } else { parts.join(" -> ") }
+    }
+}
+
+unsafe fn attr_string(a: &IMFAttributes, key: &GUID) -> Option<String> {
+    unsafe {
+        let n = a.GetStringLength(key).ok()? as usize;
+        let mut buf = vec![0u16; n + 1];
+        a.GetString(key, &mut buf, None).ok()?;
+        Some(String::from_utf16_lossy(&buf[..n]))
+    }
+}
+
 unsafe fn audio_type(subtype: &GUID, bytes_per_sec: u32) -> Result<IMFMediaType> {
     unsafe {
         let t = MFCreateMediaType()?;
@@ -196,6 +246,12 @@ impl HwEncoder {
                 None
             };
             w.BeginWriting().context("BeginWriting")?;
+            // Once per run: what Windows built, for diagnosing footage that
+            // doesn't play on some graphics cards (issue #1).
+            static LOGGED: AtomicBool = AtomicBool::new(false);
+            if !LOGGED.swap(true, Ordering::Relaxed) {
+                log::info!("hardware encoder: {}x{} -> {}x{} @{} fps, {} bps, low latency on; {}", cfg.src_width, cfg.src_height, cfg.out_width, cfg.out_height, cfg.fps, cfg.bitrate, describe_chain(&w, video));
+            }
             Writer { w, video, audio, _mgr: mgr }
         };
 

@@ -369,6 +369,8 @@ impl Engine {
             if c.engine != s.capture_engine {
                 // A fresh choice gets a fresh chance after an earlier fallback.
                 self.shared.hw_disabled.store(false, Ordering::Relaxed);
+                self.shared.hw_checked.store(false, Ordering::Relaxed);
+                crate::capture::forget_hw_bad();
             }
             c.engine = s.capture_engine;
         }

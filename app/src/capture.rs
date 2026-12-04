@@ -225,6 +225,10 @@ pub struct Shared {
     /// Set when the Hardware engine failed; Standard is used until the next
     /// capture run (or the setting changes).
     pub hw_disabled: AtomicBool,
+    /// The graphics card and driver the Hardware engine runs on.
+    pub hw_key: Mutex<Option<String>>,
+    /// A Hardware chunk has been decoded and looked at this run.
+    pub hw_checked: AtomicBool,
 }
 
 impl Shared {
@@ -245,6 +249,8 @@ impl Shared {
             last_perf: Mutex::new(None),
             active_engine: Mutex::new(String::new()),
             hw_disabled: AtomicBool::new(false),
+            hw_key: Mutex::new(None),
+            hw_checked: AtomicBool::new(false),
         }
     }
 
@@ -311,9 +317,89 @@ pub fn disable_hw(shared: &Shared, why: &str) {
     }
 }
 
+// ---------------------------------------------------------------- hardware footage check
+// Some graphics cards' encoders write files that never play (issue #1: green
+// or undecodable video on an AMD RX 7900 XTX) without reporting any error.
+// The first Hardware chunk of each run is decoded and looked at; if it's
+// unplayable, that card and driver are remembered and Standard is used until
+// the driver changes or Hardware is chosen again.
+
+/// Identifies the graphics card and driver version.
+fn adapter_key(device: &ID3D11Device) -> String {
+    use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+    unsafe {
+        let Ok(adapter) = device.cast::<IDXGIDevice>().and_then(|d| d.GetAdapter()) else { return "unknown adapter".into() };
+        let desc = adapter.GetDesc().unwrap_or_default();
+        let name = String::from_utf16_lossy(&desc.Description).trim_end_matches(' ').trim().to_string();
+        let ver = adapter.CheckInterfaceSupport(&IDXGIDevice::IID).map(|v| driver_version(v as u64)).unwrap_or_default();
+        format!("{name} [{:04x}:{:04x}] driver {ver}", desc.VendorId, desc.DeviceId)
+    }
+}
+
+fn driver_version(v: u64) -> String {
+    format!("{}.{}.{}.{}", v >> 48, (v >> 32) & 0xffff, (v >> 16) & 0xffff, v & 0xffff)
+}
+
+fn hw_marker_path() -> PathBuf {
+    crate::settings::config_dir().join("hardware_unplayable.txt")
+}
+
+/// The card and driver in `key` wrote unplayable Hardware footage before.
+pub fn hw_known_bad_in(marker: &std::path::Path, key: &str) -> bool {
+    std::fs::read_to_string(marker).is_ok_and(|t| t.lines().next() == Some(key))
+}
+
+pub fn mark_hw_bad_in(marker: &std::path::Path, key: &str, why: &str) {
+    if let Some(d) = marker.parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    let _ = std::fs::write(marker, format!("{key}
+{why}
+"));
+}
+
+/// Choosing an engine again gives Hardware a fresh try.
+pub fn forget_hw_bad() {
+    let _ = std::fs::remove_file(hw_marker_path());
+}
+
+/// After a Hardware chunk is written: on the run's first, decode it and look.
+fn check_hw_chunk(shared: &Shared, path: &std::path::Path) {
+    if shared.hw_checked.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let info = crate::mp4info::inspect(path);
+    match crate::health::check_picture(path) {
+        Ok(()) => log::info!("hardware footage check passed: {}", info.summary()),
+        Err(why) => {
+            let key = shared.hw_key.lock().clone().unwrap_or_default();
+            log::error!("hardware footage from {key} doesn't play back: {why}; file: {}", info.summary());
+            mark_hw_bad_in(&hw_marker_path(), &key, &why);
+            disable_hw(shared, &format!("its footage doesn't play back on this graphics card ({why})"));
+            // The chunk being written now is from the same encoder: cut it.
+            shared.cut_request.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
 fn make_encoder(shared: &Shared, device: &SendDevice, cfg: &RecordConfig, w: u32, h: u32) -> anyhow::Result<(Enc, String)> {
     let (ow, oh) = out_size(w, h, cfg.preset.height);
     let ecfg = EncoderConfig { src_width: w, src_height: h, out_width: ow, out_height: oh, fps: cfg.preset.fps, bitrate: cfg.preset.bitrate, audio: cfg.audio };
+    if wants_hw(shared, cfg) {
+        let key = shared
+            .hw_key
+            .lock()
+            .get_or_insert_with(|| {
+                let k = adapter_key(&device.0);
+                log::info!("graphics card for the hardware engine: {k}");
+                k
+            })
+            .clone();
+        if hw_known_bad_in(&hw_marker_path(), &key) {
+            log::warn!("hardware capture engine skipped: its footage didn't play back on {key}");
+            shared.hw_disabled.store(true, Ordering::Relaxed);
+        }
+    }
     if wants_hw(shared, cfg) {
         let name = chunk_name();
         let path = cfg.chunks_dir.join(&name);
@@ -427,6 +513,9 @@ impl Capture {
                 let r = a.enc.finish();
                 if was_hw && let Err(e) = &r {
                     disable_hw(&shared, &format!("finalising chunk: {e:#}"));
+                }
+                if was_hw && r.is_ok() && frames > 1 {
+                    check_hw_chunk(&shared, &path);
                 }
                 match r {
                     Ok(()) if frames > 1 => {
@@ -717,7 +806,23 @@ impl Drop for Capture {
 
 #[cfg(test)]
 mod tests {
-    use super::out_size;
+    use super::*;
+
+    /// A card/driver is remembered as bad only for that exact card and
+    /// driver: a driver update tries Hardware again.
+    #[test]
+    fn remembers_unplayable_hardware_per_driver() {
+        let m = std::env::temp_dir().join(format!("fr-hw-marker-{}.txt", std::process::id()));
+        let _ = std::fs::remove_file(&m);
+        let key = "AMD Radeon RX 7900 XTX [1002:744c] driver 32.0.12033.1030";
+        assert!(!hw_known_bad_in(&m, key));
+        mark_hw_bad_in(&m, key, "the picture is solid green");
+        assert!(hw_known_bad_in(&m, key));
+        assert!(!hw_known_bad_in(&m, "AMD Radeon RX 7900 XTX [1002:744c] driver 32.0.13000.1"));
+        let _ = std::fs::remove_file(&m);
+        assert_eq!(driver_version(0x0020_0000_2F01_0406), "32.0.12033.1030");
+    }
+
     #[test]
     fn output_size_keeps_aspect() {
         assert_eq!(out_size(1920, 1080, 720), (1280, 720));
