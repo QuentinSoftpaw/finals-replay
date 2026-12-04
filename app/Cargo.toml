@@ -1,6 +1,6 @@
 [package]
 name = "finals-replay"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2024"
 description = "Lightweight auto-recorder and match reporter for THE FINALS"
 default-run = "finals-replay"
@@ -93,6 +93,11 @@ features = [
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Input_KeyboardAndMouse",
 ]
+
+# windows-capture with its D3D11 device created with video support (see
+# vendor/windows-capture/src/d3d11.rs, "Finals Replay patch").
+[patch.crates-io]
+windows-capture = { path = "vendor/windows-capture" }
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

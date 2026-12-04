@@ -12,8 +12,6 @@ use std::time::Instant;
 
 use finals_core::encoder::{ChunkEncoder, EncoderConfig};
 use windows::Graphics::DirectX::Direct3D11::IDirect3DSurface;
-use windows::Win32::Foundation::HMODULE;
-use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::IDXGISurface;
@@ -33,12 +31,9 @@ fn main() -> anyhow::Result<()> {
     let gate = !args.iter().any(|a| a == "--no-gate");
     let (w, h) = (1920u32, 1080u32);
 
-    let mut device = None;
-    let mut context = None;
-    unsafe {
-        D3D11CreateDevice(None, D3D_DRIVER_TYPE_HARDWARE, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT, None, D3D11_SDK_VERSION, Some(&mut device), None, Some(&mut context))?;
-    }
-    let (device, context) = (device.unwrap(), context.unwrap());
+    // The same device capture records from.
+    let (device, context) = windows_capture::d3d11::create_d3d_device()?;
+    println!("video support: {}", finals_core::capture::video_support(&device));
 
     let mut ring = Vec::new();
     for _ in 0..ring_n {

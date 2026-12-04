@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Finals Replay",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "identifier": "com.finalsreplay.app",
   "build": {
     "frontendDist": "../ui"

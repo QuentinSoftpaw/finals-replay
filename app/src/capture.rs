@@ -332,8 +332,16 @@ fn adapter_key(device: &ID3D11Device) -> String {
         let desc = adapter.GetDesc().unwrap_or_default();
         let name = String::from_utf16_lossy(&desc.Description).trim_end_matches(' ').trim().to_string();
         let ver = adapter.CheckInterfaceSupport(&IDXGIDevice::IID).map(|v| driver_version(v as u64)).unwrap_or_default();
-        format!("{name} [{:04x}:{:04x}] driver {ver}", desc.VendorId, desc.DeviceId)
+        let video = if video_support(device) { "video support" } else { "no video support" };
+        format!("{name} [{:04x}:{:04x}] driver {ver}, {video}", desc.VendorId, desc.DeviceId)
     }
+}
+
+/// The device can run Media Foundation's video processor and hardware
+/// encoders (it was created with D3D11_CREATE_DEVICE_VIDEO_SUPPORT). Some
+/// AMD drivers encode black or green frames from a device without it.
+pub fn video_support(device: &ID3D11Device) -> bool {
+    device.cast::<windows::Win32::Graphics::Direct3D11::ID3D11VideoDevice>().is_ok()
 }
 
 fn driver_version(v: u64) -> String {
@@ -385,16 +393,16 @@ fn check_hw_chunk(shared: &Shared, path: &std::path::Path) {
 fn make_encoder(shared: &Shared, device: &SendDevice, cfg: &RecordConfig, w: u32, h: u32) -> anyhow::Result<(Enc, String)> {
     let (ow, oh) = out_size(w, h, cfg.preset.height);
     let ecfg = EncoderConfig { src_width: w, src_height: h, out_width: ow, out_height: oh, fps: cfg.preset.fps, bitrate: cfg.preset.bitrate, audio: cfg.audio };
+    let key = shared
+        .hw_key
+        .lock()
+        .get_or_insert_with(|| {
+            let k = adapter_key(&device.0);
+            log::info!("graphics card for capture: {k}");
+            k
+        })
+        .clone();
     if wants_hw(shared, cfg) {
-        let key = shared
-            .hw_key
-            .lock()
-            .get_or_insert_with(|| {
-                let k = adapter_key(&device.0);
-                log::info!("graphics card for the hardware engine: {k}");
-                k
-            })
-            .clone();
         if hw_known_bad_in(&hw_marker_path(), &key) {
             log::warn!("hardware capture engine skipped: its footage didn't play back on {key}");
             shared.hw_disabled.store(true, Ordering::Relaxed);
@@ -821,6 +829,15 @@ mod tests {
         assert!(!hw_known_bad_in(&m, "AMD Radeon RX 7900 XTX [1002:744c] driver 32.0.13000.1"));
         let _ = std::fs::remove_file(&m);
         assert_eq!(driver_version(0x0020_0000_2F01_0406), "32.0.12033.1030");
+    }
+
+    #[test]
+    fn capture_device_has_video_support() {
+        // The patched windows-capture (app/vendor) creates its device with
+        // video support whenever the graphics card can do video.
+        let (device, _) = windows_capture::d3d11::create_d3d_device().expect("a D3D11 device");
+        assert!(video_support(&device), "{}", adapter_key(&device));
+        assert!(adapter_key(&device).ends_with(", video support"));
     }
 
     #[test]
