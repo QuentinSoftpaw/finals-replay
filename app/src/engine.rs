@@ -150,6 +150,8 @@ struct Engine {
     shared: Arc<Shared>,
     cap_events: Receiver<CaptureEvent>,
     audio_tx: Sender<AudioPacket>,
+    /// The microphone the audio thread mixes in (see `Settings::mic_choice`).
+    mic: audio::MicChoice,
     obs_rx: Receiver<(Observation, f32)>,
     boost_until: Arc<AtomicI64>,
     diag: Arc<Mutex<Option<Diagnostics>>>,
@@ -218,6 +220,7 @@ impl Engine {
         let (post_tx, post_rx) = unbounded::<(String, PostOutcome)>();
         spawn_ocr_thread(profile, ocr_rx, obs_tx, boost_until.clone(), diag.clone(), diag_enabled.clone(), shared.clone(), ocr_ok.clone());
 
+        let mic = Arc::new(Mutex::new(settings.mic_choice()));
         let mut e = Self {
             settings,
             on_event,
@@ -228,6 +231,7 @@ impl Engine {
             shared,
             cap_events: ev_rx,
             audio_tx,
+            mic,
             obs_rx,
             boost_until,
             diag,
@@ -365,6 +369,7 @@ impl Engine {
             let mut c = self.shared.config.lock();
             c.preset = s.quality.preset();
             c.audio = s.record_audio;
+            *self.mic.lock() = s.mic_choice();
             c.chunk_seconds = s.chunk_seconds;
             if c.engine != s.capture_engine {
                 // A fresh choice gets a fresh chance after an earlier fallback.
@@ -467,7 +472,7 @@ impl Engine {
         );
         let control = Capture::start_free_threaded(cs).map_err(|e| anyhow::anyhow!("{e}"))?;
         let audio_stop = Arc::new(AtomicBool::new(false));
-        let audio_thread = Some(audio::spawn(self.audio_tx.clone(), audio_stop.clone()));
+        let audio_thread = Some(audio::spawn(self.audio_tx.clone(), audio_stop.clone(), self.mic.clone()));
         log::info!("capture started");
         Ok(CaptureRun { control: Some(control), audio_stop, audio_thread })
     }

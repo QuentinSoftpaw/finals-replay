@@ -162,6 +162,12 @@ fn get_settings(state: State<AppState>) -> Settings {
     state.settings.lock().clone()
 }
 
+/// Microphones to choose from, the default first.
+#[tauri::command]
+async fn list_mics() -> Vec<finals_core::mic::MicDevice> {
+    finals_core::mic::list()
+}
+
 #[tauri::command]
 fn save_settings(app: AppHandle, state: State<AppState>, settings: Settings) -> Result<Settings, String> {
     let s = settings.sanitized();
@@ -785,6 +791,7 @@ fn main() {
             export_game,
             get_settings,
             save_settings,
+            list_mics,
             list_sessions,
             ranked_history,
             close_window,

@@ -74,6 +74,12 @@ pub struct Settings {
     pub player_name: String,
     pub quality: Quality,
     pub record_audio: bool,
+    /// Mix a microphone into the recording's audio (with `record_audio`).
+    pub record_mic: bool,
+    /// The microphone's device id; empty for the default device.
+    pub mic_device: String,
+    /// Its name when chosen, to show while it's unplugged.
+    pub mic_device_name: String,
     pub recordings_dir: PathBuf,
     /// Footage of the oldest games is deleted beyond this (stats are kept).
     pub storage_cap_gb: f32,
@@ -120,6 +126,12 @@ fn yes() -> bool {
 impl Settings {
     /// Whether a game of this mode is recorded. An unknown mode is (the mode
     /// is often only read partway through; footage is kept until then).
+    /// The microphone to mix in, for `audio::spawn`: none unless both audio
+    /// and the mic are on; an empty id is the default device.
+    pub fn mic_choice(&self) -> Option<String> {
+        (self.record_audio && self.record_mic).then(|| self.mic_device.clone())
+    }
+
     pub fn wants_mode(&self, mode: Option<&str>) -> bool {
         let Some(mode) = mode else { return true };
         let ranked = mode.to_ascii_lowercase().contains("rank");
@@ -140,6 +152,9 @@ impl Default for Settings {
             player_name: String::new(),
             quality: Quality::Low,
             record_audio: true,
+            record_mic: false,
+            mic_device: String::new(),
+            mic_device_name: String::new(),
             recordings_dir: videos.join("Finals Replay"),
             storage_cap_gb: 40.0,
             game_process: DEFAULT_GAME_PROCESS.into(),
@@ -258,6 +273,22 @@ mod tests {
         assert_eq!(old.sanitized().capture_engine, CaptureEngine::Hardware);
         let chosen: Settings = serde_json::from_str(r#"{"capture_engine":"standard","engine_default":1}"#).unwrap();
         assert_eq!(chosen.sanitized().capture_engine, CaptureEngine::Standard);
+    }
+
+    /// The mic is off by default (and for settings saved before it), and
+    /// only records along with system audio.
+    #[test]
+    fn mic_follows_audio() {
+        let mut s = Settings::default();
+        assert!(!s.record_mic && s.mic_choice().is_none());
+        let old: Settings = serde_json::from_str(r#"{"record_audio":true}"#).unwrap();
+        assert!(!old.record_mic && old.mic_device.is_empty());
+        s.record_mic = true;
+        assert_eq!(s.mic_choice().as_deref(), Some(""));
+        s.mic_device = "{0.0.1.00000000}.{abc}".into();
+        assert_eq!(s.mic_choice().as_deref(), Some("{0.0.1.00000000}.{abc}"));
+        s.record_audio = false;
+        assert!(s.mic_choice().is_none());
     }
 
     #[test]
