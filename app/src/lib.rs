@@ -57,6 +57,7 @@ pub mod postmatch;
 pub mod ranked;
 pub mod session;
 pub mod settings;
+pub mod sink_tap;
 pub mod store;
 pub mod text;
 pub mod types;
