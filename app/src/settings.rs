@@ -124,14 +124,14 @@ fn yes() -> bool {
 }
 
 impl Settings {
-    /// Whether a game of this mode is recorded. An unknown mode is (the mode
-    /// is often only read partway through; footage is kept until then).
     /// The microphone to mix in, for `audio::spawn`: none unless both audio
     /// and the mic are on; an empty id is the default device.
     pub fn mic_choice(&self) -> Option<String> {
         (self.record_audio && self.record_mic).then(|| self.mic_device.clone())
     }
 
+    /// Whether a game of this mode is recorded. An unknown mode is (the mode
+    /// is often only read partway through; footage is kept until then).
     pub fn wants_mode(&self, mode: Option<&str>) -> bool {
         let Some(mode) = mode else { return true };
         let ranked = mode.to_ascii_lowercase().contains("rank");
