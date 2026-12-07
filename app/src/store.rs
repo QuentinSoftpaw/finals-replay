@@ -31,6 +31,9 @@ pub struct SessionSummary {
     #[serde(default)]
     pub map: Option<String>,
     pub tournament: bool,
+    /// A private match (scrim); `mode` is its ruleset.
+    #[serde(default)]
+    pub private: bool,
     pub result: Option<EndKind>,
     pub matches: usize,
     pub totals: Stats,
@@ -154,6 +157,7 @@ impl Store {
                     mode: s.mode,
                     map: s.map,
                     tournament: s.tournament,
+                    private: s.private,
                     result: s.result,
                     matches: s.matches.len(),
                     totals: s.totals,

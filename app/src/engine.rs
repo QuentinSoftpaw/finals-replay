@@ -637,7 +637,7 @@ impl Engine {
         let now = clock::now_ms();
         let Some(mut s) = self.manager.finalize(now, reason.clone()) else { return };
         self.detector.reset_match();
-        if !self.settings.wants_mode(s.mode.as_deref()) {
+        if !self.settings.wants_mode(s.mode.as_deref(), s.private) {
             // A mode left out in settings: no report, and its footage goes
             // with the rolling buffer.
             log::info!("session {} not kept: {:?} isn't recorded", s.id, s.mode);
@@ -757,8 +757,9 @@ impl Engine {
 
     /// The game in progress is of a mode left out in settings.
     fn skipped_mode(&self) -> Option<String> {
-        let mode = self.manager.session.as_ref()?.mode.clone()?;
-        (!self.settings.wants_mode(Some(&mode))).then_some(mode)
+        let s = self.manager.session.as_ref()?;
+        let mode = if s.private { crate::session::PRIVATE_MATCH.to_string() } else { s.mode.clone()? };
+        (!self.settings.wants_mode(s.mode.as_deref(), s.private)).then_some(mode)
     }
 
     /// Footage outside any game is only kept as a short rolling buffer.

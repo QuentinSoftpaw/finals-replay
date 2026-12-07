@@ -99,6 +99,8 @@ pub struct Detector {
     last_place_t: i64,
     last_menu_rs: (i32, i64),
     last_mode: (String, i64),
+    /// When a private-match screen was last read.
+    last_private: i64,
     last_map: (String, i64),
     last_end: HashMap<&'static str, i64>,
     last_menu: i64,
@@ -162,6 +164,7 @@ impl Detector {
             last_place_t: i64::MIN / 2,
             last_menu_rs: (0, i64::MIN / 2),
             last_mode: (String::new(), i64::MIN / 2),
+            last_private: i64::MIN / 2,
             last_map: (String::new(), i64::MIN / 2),
             last_end: HashMap::new(),
             last_menu: i64::MIN / 2,
@@ -384,6 +387,9 @@ impl Detector {
         // Main-menu frames show playlist tiles with mode names: don't read those
         // as the current mode/round.
         let menu_now = region == "full" && self.detect_menu(t, &lines, &mut out);
+        if region == "full" || region == "center" {
+            self.detect_private(t, &lines, &mut out);
+        }
         if (region == "full" || region == "center") && !menu_now && t - self.last_menu > 2_500 {
             self.detect_banners(t, &lines, &mut out);
         }
@@ -825,6 +831,26 @@ impl Detector {
 
     // ---------------------------------------------------- banners and modes
 
+    /// Private-match screens (its lobby, loading screen, results header),
+    /// menus included: the lobby is one. The playlist menu's own entry (down
+    /// the left edge) and the home screen's selected-playlist box are only
+    /// what you might play.
+    fn detect_private(&mut self, t: i64, lines: &[OcrLine], out: &mut Vec<Signal>) {
+        for l in lines {
+            let Some(w) = l.words.first() else { continue };
+            let playlist_box = w.x > 0.68 && w.y > 0.74 && w.y < 0.88;
+            let mode_list = w.x < 0.12 && w.y > 0.1 && w.y < 0.95;
+            if playlist_box || mode_list || !self.prof.private_match.is_match(&l.text) || ["PLAY AGAIN", "CHANGE"].iter().any(|k| l.text.contains(k)) {
+                continue;
+            }
+            if t - self.last_private >= 60_000 {
+                out.push(Signal::Mode { t, name: crate::session::PRIVATE_MATCH.into(), tournament: false });
+            }
+            self.last_private = t;
+            return;
+        }
+    }
+
     fn detect_banners(&mut self, t: i64, lines: &[OcrLine], out: &mut Vec<Signal>) {
         for l in lines {
             let first = l.words.first();
@@ -853,8 +879,20 @@ impl Detector {
             // for, not what you're playing.
             let playlist_box = l.words.first().is_some_and(|w| w.x > 0.68 && w.y > 0.74 && w.y < 0.88);
             let in_menu = t - self.last_menu < 5_000;
-            let noisy = playlist_box || in_menu || u.contains(':') || u.chars().any(|c| c.is_ascii_digit() && !u.contains("CA5H")) || ["BADGE", "SCORE", "PLAY AGAIN", "CHANGE", "LEADERBOARD"].iter().any(|k| u.contains(k));
-            let mode = if noisy { None } else { self
+            // The playlist menu lists every mode down the left edge.
+            let mode_list = l.words.first().is_some_and(|w| w.x < 0.12 && w.y > 0.1 && w.y < 0.95);
+            // The results header names the mode: "WINNERS QUICKCASH / MONACO".
+            if header && u.contains('/') {
+                if let Some((name, tournament)) = header_mode(u) {
+                    if !(self.last_mode.0 == name && t - self.last_mode.1 < 60_000) {
+                        out.push(Signal::Mode { t, name: name.clone(), tournament });
+                    }
+                    self.last_mode = (name, t);
+                    continue;
+                }
+            }
+            let noisy = playlist_box || mode_list || in_menu || u.contains(':') || u.chars().any(|c| c.is_ascii_digit() && !u.contains("CA5H")) || ["BADGE", "SCORE", "PLAY AGAIN", "CHANGE", "LEADERBOARD"].iter().any(|k| u.contains(k));
+            let mode = if noisy || self.prof.private_match.is_match(u) { None } else { self
                 .prof
                 .tournament_mode
                 .iter()
@@ -1945,11 +1983,54 @@ fn fold_ef(s: &str) -> String {
     s.chars().map(|c| if c == 'F' { 'E' } else { c }).collect()
 }
 
+/// Modes as the game names them, as stored: (read, stored name, tournament).
+/// Ranked is stored as "Ranked" (reports and the RS logic key on it), and
+/// World Tour is the old name of Cashout.
+const MODES: [(&str, &str, bool); 17] = [
+    ("Ranked Cashout", "Ranked", true),
+    ("Ranked", "Ranked", true),
+    ("Cashout (Bots)", "Cashout (Bots)", true),
+    ("Cashout", "Cashout", true),
+    ("World Tour", "Cashout", true),
+    ("Tournament", "Tournament", true),
+    ("Quick Cash (Bots)", "Quick Cash (Bots)", false),
+    ("Quick Cash", "Quick Cash", false),
+    ("Solo Showdown", "Solo Showdown", false),
+    ("Point Break", "Point Break", false),
+    ("Power Shift", "Power Shift", false),
+    ("Team Deathmatch", "Team Deathmatch", false),
+    ("Practice Range", "Practice Range", false),
+    ("Bank It", "Bank It", false),
+    ("Terminal Attack", "Terminal Attack", false),
+    ("Head 2 Head", "Head 2 Head", false),
+    ("Private Match", crate::session::PRIVATE_MATCH, false),
+];
+
+/// A mode name for matching OCR: letters and digits only, the stylised
+/// heading font's 5-for-S folded ("QUICKCA5H(BOT5)" -> "QUICKCASHBOTS").
+fn mode_key(s: &str) -> String {
+    norm_alnum(s).replace('5', "S")
+}
+
+/// A known mode read exactly (spacing and 5/S aside).
+fn known_mode(s: &str) -> Option<(&'static str, bool)> {
+    let k = mode_key(s);
+    MODES.iter().find(|m| mode_key(m.0) == k).map(|m| (m.1, m.2))
+}
+
 /// Mode names with OCR spacing normalised ("QUICKCASH" -> "Quick Cash").
 fn canonical_mode(s: &str) -> String {
-    const MODES: [&str; 11] = ["Quick Cash", "Bank It", "Power Shift", "Team Deathmatch", "Terminal Attack", "Head 2 Head", "Point Break", "Practice Range", "World Tour", "Ranked", "Tournament"];
-    let k = norm_alnum(s);
-    MODES.iter().find(|m| norm_alnum(m) == k).map(|m| m.to_string()).unwrap_or_else(|| title_case(s))
+    known_mode(s).map(|m| m.0.to_string()).unwrap_or_else(|| title_case(s))
+}
+
+/// The mode in a results header, "<RESULT> <MODE> / <MAP>": the words
+/// between the result and the slash, if they're a known mode.
+fn header_mode(text: &str) -> Option<(String, bool)> {
+    let before = text.split('/').next()?;
+    let words: Vec<&str> = before.split_whitespace().collect();
+    // The result is one word (WINNERS, DEFEATED, VICTORY, ...); try the
+    // rest, and the whole line in case the result wasn't read.
+    [words.get(1..), Some(&words[..])].into_iter().flatten().find_map(|w| known_mode(&w.join(" ")).map(|(n, t)| (n.to_string(), t)))
 }
 
 fn title_case(s: &str) -> String {
@@ -2668,6 +2749,63 @@ mod tests {
         assert!(!s.iter().any(|x| matches!(x, Signal::Mode { tournament: true, .. })), "{s:?}");
         assert!(s.iter().any(|x| matches!(x, Signal::Mode { name, .. } if name == "Quick Cash")), "{s:?}");
         assert!(s.iter().any(|x| matches!(x, Signal::Map { name, .. } if name == "Galaxy Estates")), "{s:?}");
+    }
+
+    fn modes_in(s: &[Signal]) -> Vec<(String, bool)> {
+        s.iter().filter_map(|x| match x { Signal::Mode { name, tournament, .. } => Some((name.clone(), *tournament)), _ => None }).collect()
+    }
+
+    /// Results headers name every mode, Cashout included (a bare CASHOUT is
+    /// everywhere in play, so only the header counts), and private matches.
+    #[test]
+    fn header_names_the_mode() {
+        for (mode, want, tour) in [
+            ("CA5HOUT", "Cashout", true),
+            ("RANKED CA5HOUT", "Ranked", true),
+            ("CASHOUT (BOT5)", "Cashout (Bots)", true),
+            ("QUICKCA5H(BOT5)", "Quick Cash (Bots)", false),
+            ("SOLOSHOWDOWN", "Solo Showdown", false),
+            ("TEAMDEATHMATCH", "Team Deathmatch", false),
+            ("PRIVATEMATCH", PRIVATE_MATCH_NAME, false),
+        ] {
+            let mut d = det();
+            let mut words = vec![hw("WINNERS", 0.054, 0.016, 0.05)];
+            words.extend(mode.split(' ').map(|m| hw(m, 0.11, 0.016, 0.06)));
+            words.extend([hw("/", 0.18, 0.016, 0.01), hw("MONACO", 0.2, 0.016, 0.08)]);
+            let s = d.feed(&obs(1000, "full", vec![line(words)]));
+            assert!(modes_in(&s).contains(&(want.to_string(), tour)), "{mode}: {s:?}");
+        }
+        assert_eq!(header_mode("DEFEATED SOMETHING NEW / MONACO"), None);
+        assert_eq!(header_mode("QUICKCASH / KYOTO"), Some(("Quick Cash".into(), false)), "result word missed");
+    }
+
+    const PRIVATE_MATCH_NAME: &str = crate::session::PRIVATE_MATCH;
+
+    #[test]
+    fn plain_cashout_in_play_is_no_mode() {
+        let mut d = det();
+        let s = d.feed(&obs(1000, "center", vec![line(vec![w("CASHOUT", 0.5, 0.45, 0.06)])]));
+        assert!(modes_in(&s).is_empty(), "{s:?}");
+    }
+
+    /// The private lobby is a menu but still marks the game; the playlist
+    /// menu's own Private Match entry (down the left edge) doesn't.
+    #[test]
+    fn private_match_screens() {
+        let mut d = det();
+        // The playlist menu, real read (2026-12-06).
+        let s = d.feed(&obs(1000, "full", vec![
+            line(vec![w("O", 0.06, 0.14, 0.01), w("RANKED", 0.07, 0.14, 0.04), w("CA5HOUT", 0.12, 0.14, 0.05)]),
+            line(vec![w("O", 0.06, 0.85, 0.01), w("PRIVATEMATCH", 0.07, 0.85, 0.08)]),
+        ]));
+        assert!(modes_in(&s).is_empty(), "{s:?}");
+        // A lobby title, with the menu up.
+        d.last_menu = 2000;
+        let s = d.feed(&obs(2000, "full", vec![line(vec![w("PRIVATE", 0.42, 0.06, 0.05), w("MATCH", 0.48, 0.06, 0.05)])]));
+        assert_eq!(modes_in(&s), vec![(PRIVATE_MATCH_NAME.to_string(), false)]);
+        // Once a minute is enough.
+        let s = d.feed(&obs(3000, "full", vec![line(vec![w("PRIVATE", 0.42, 0.06, 0.05), w("MATCH", 0.48, 0.06, 0.05)])]));
+        assert!(modes_in(&s).is_empty(), "{s:?}");
     }
 
     #[test]

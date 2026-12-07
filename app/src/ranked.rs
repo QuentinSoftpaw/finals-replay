@@ -482,7 +482,7 @@ pub fn apply_menu_readings(sessions: &mut [Session], menu: &[(i64, i32)]) {
 }
 
 pub fn is_ranked(s: &Session) -> bool {
-    s.ranked.is_some() || s.mode.as_deref().map(|m| m.to_ascii_lowercase().contains("ranked")).unwrap_or(false)
+    !s.private && (s.ranked.is_some() || s.mode.as_deref().map(|m| m.to_ascii_lowercase().contains("ranked")).unwrap_or(false))
 }
 
 /// True if `spans` cover [from, to] with no gap over the slack.

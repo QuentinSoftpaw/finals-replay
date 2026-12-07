@@ -22,7 +22,7 @@ use windows::Win32::Media::Audio::{
 };
 use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
 
-use crate::audio_mix::{MicTimeline, packet_ready};
+use crate::audio_mix::{MicTimeline, gain_of, packet_ready};
 use crate::clock;
 use crate::encoder::{AUDIO_BLOCK, AUDIO_CHANNELS, AUDIO_RATE};
 
@@ -41,9 +41,16 @@ impl AudioPacket {
     }
 }
 
-/// The microphone to mix in: `None` for none, `Some("")` for the default
-/// device, else a device id. Read live, so a change applies at once.
-pub type MicChoice = Arc<Mutex<Option<String>>>;
+/// A microphone to mix in: a device id (empty for the default device) and its
+/// volume in percent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MicSetup {
+    pub device: String,
+    pub volume: u32,
+}
+
+/// The microphone to mix in, or none. Read live, so a change applies at once.
+pub type MicChoice = Arc<Mutex<Option<MicSetup>>>;
 
 /// Runs system-audio capture (and the chosen microphone) until `stop`.
 pub fn spawn(tx: Sender<AudioPacket>, stop: Arc<AtomicBool>, mic: MicChoice) -> std::thread::JoinHandle<()> {
@@ -84,6 +91,7 @@ struct Mixer {
 
 struct MicRun {
     device: String,
+    gain: f32,
     timeline: Arc<Mutex<MicTimeline>>,
     live: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
@@ -92,20 +100,25 @@ struct MicRun {
 
 impl Mixer {
     /// Starts, stops or switches the mic thread to match `choice`.
-    fn follow(&mut self, choice: Option<String>) {
-        if self.mic.as_ref().map(|m| &m.device) == choice.as_ref() {
+    fn follow(&mut self, choice: Option<MicSetup>) {
+        if let (Some(m), Some(c)) = (&mut self.mic, &choice) {
+            if m.device == c.device {
+                m.gain = gain_of(c.volume);
+                return;
+            }
+        } else if self.mic.is_none() && choice.is_none() {
             return;
         }
         if let Some(m) = self.mic.take() {
             m.stop.store(true, Ordering::Relaxed);
             let _ = m.thread.join();
         }
-        if let Some(device) = choice {
+        if let Some(MicSetup { device, volume }) = choice {
             let timeline = Arc::new(Mutex::new(MicTimeline::default()));
             let live = Arc::new(AtomicBool::new(false));
             let stop = Arc::new(AtomicBool::new(false));
             let thread = crate::mic::spawn(device.clone(), timeline.clone(), live.clone(), stop.clone());
-            self.mic = Some(MicRun { device, timeline, live, stop, thread });
+            self.mic = Some(MicRun { device, gain: gain_of(volume), timeline, live, stop, thread });
         }
     }
 
@@ -123,7 +136,7 @@ impl Mixer {
                 break;
             }
             let mut p = self.pending.pop_front().unwrap();
-            tl.mix_into(p.qpc_100ns, &mut p.pcm);
+            tl.mix_into(p.qpc_100ns, &mut p.pcm, m.gain);
             drop(tl);
             let _ = tx.try_send(p);
         }

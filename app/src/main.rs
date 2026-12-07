@@ -24,6 +24,8 @@ struct AppState {
     /// A newer release, once a check has found one.
     update: Mutex<Option<UpdateInfo>>,
     updating: std::sync::atomic::AtomicBool,
+    /// The microphone check in Settings, while it runs.
+    mic_test: Mutex<Option<finals_core::mic_test::MicTest>>,
 }
 
 impl AppState {
@@ -166,6 +168,32 @@ fn get_settings(state: State<AppState>) -> Settings {
 #[tauri::command]
 async fn list_mics() -> Vec<finals_core::mic::MicDevice> {
     finals_core::mic::list()
+}
+
+/// Starts (or restarts on another device) the microphone check.
+#[tauri::command]
+fn mic_test_start(state: State<AppState>, device: String, volume: u32) {
+    let mut t = state.mic_test.lock();
+    *t = None;
+    *t = Some(finals_core::mic_test::MicTest::start(device, volume));
+}
+
+#[tauri::command]
+fn mic_test_stop(state: State<AppState>) {
+    state.mic_test.lock().take();
+}
+
+#[tauri::command]
+fn mic_test_volume(state: State<AppState>, volume: u32) {
+    if let Some(t) = state.mic_test.lock().as_ref() {
+        t.set_volume(volume);
+    }
+}
+
+/// The check's level, 0 to 1, or none when it isn't running.
+#[tauri::command]
+fn mic_test_level(state: State<AppState>) -> Option<f32> {
+    state.mic_test.lock().as_ref().and_then(|t| t.level())
 }
 
 #[tauri::command]
@@ -731,7 +759,7 @@ fn main() {
             if std::env::args().any(|a| a == "--overhead-test") {
                 let _ = eng.tx.send(Command::OverheadTest);
             }
-            app.manage(AppState { settings: Mutex::new(settings.clone()), engine: eng, open_game: Mutex::new(None), exporting: Arc::new(Mutex::new(None)), update: Mutex::new(None), updating: Default::default() });
+            app.manage(AppState { settings: Mutex::new(settings.clone()), engine: eng, open_game: Mutex::new(None), exporting: Arc::new(Mutex::new(None)), update: Mutex::new(None), updating: Default::default(), mic_test: Mutex::new(None) });
             listen_for_show(handle.clone());
             watch_for_updates(handle.clone());
             if !tray_start {
@@ -792,6 +820,10 @@ fn main() {
             get_settings,
             save_settings,
             list_mics,
+            mic_test_start,
+            mic_test_stop,
+            mic_test_volume,
+            mic_test_level,
             list_sessions,
             ranked_history,
             close_window,

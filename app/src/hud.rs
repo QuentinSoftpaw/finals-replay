@@ -31,6 +31,10 @@ pub struct HeaderDef {
     pub aliases: Vec<String>,
 }
 
+fn default_private_match() -> String {
+    r"\bPRIVATE ?MATCH\b".into()
+}
+
 fn default_death_card() -> [f32; 4] {
     [0.70, 0.25, 0.29, 0.12]
 }
@@ -57,6 +61,9 @@ pub struct RulesDef {
     pub round_banner: Vec<String>,
     pub tournament_mode: Vec<String>,
     pub other_mode: Vec<String>,
+    /// A private match's own screens (lobby, loading, results header).
+    #[serde(default = "default_private_match")]
+    pub private_match: String,
     pub match_end_victory: Vec<String>,
     pub match_end_out: Vec<String>,
     pub match_end_advance: Vec<String>,
@@ -122,6 +129,7 @@ pub struct HudProfile {
     pub round_banner: Vec<Regex>,
     pub tournament_mode: Vec<Regex>,
     pub other_mode: Vec<Regex>,
+    pub private_match: Regex,
     pub end_victory: Vec<Regex>,
     pub end_out: Vec<Regex>,
     pub end_advance: Vec<Regex>,
@@ -159,6 +167,7 @@ impl HudProfile {
             round_banner: res(&r.round_banner)?,
             tournament_mode: res(&r.tournament_mode)?,
             other_mode: res(&r.other_mode)?,
+            private_match: re(&r.private_match)?,
             end_victory: res(&r.match_end_victory)?,
             end_out: res(&r.match_end_out)?,
             end_advance: res(&r.match_end_advance)?,

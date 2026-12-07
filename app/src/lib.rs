@@ -52,6 +52,7 @@ pub mod hud;
 pub mod layout;
 pub mod lobby;
 pub mod mic;
+pub mod mic_test;
 pub mod logging;
 pub mod mp4info;
 pub mod ocr;

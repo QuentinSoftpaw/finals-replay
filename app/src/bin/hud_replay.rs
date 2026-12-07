@@ -543,7 +543,7 @@ fn cmd_capture_test(args: &[String]) -> Result<()> {
     let cpu0 = process_cpu_100ns();
     let wall0 = Instant::now();
     let audio_stop = Arc::new(AtomicBool::new(false));
-    let audio_thread = audio::spawn(audio_tx, audio_stop.clone(), Arc::new(parking_lot::Mutex::new(mic)));
+    let audio_thread = audio::spawn(audio_tx, audio_stop.clone(), Arc::new(parking_lot::Mutex::new(mic.clone().map(|device| audio::MicSetup { device, volume: 100 }))));
     let fps = quality.preset().fps as u64;
     let cs = Settings::new(
         Window::from_raw_hwnd(hwnd.0),

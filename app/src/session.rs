@@ -12,6 +12,9 @@ use crate::types::{EndKind, ScoreRow, Signal, Source};
 
 pub const SCHEMA: u32 = 1;
 
+/// The mode name read for a private match (scrims), whatever its ruleset.
+pub const PRIVATE_MATCH: &str = "Private Match";
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum EventKind {
@@ -148,6 +151,10 @@ pub struct Session {
     pub ended_ms: Option<i64>,
     pub mode: Option<String>,
     pub tournament: bool,
+    /// Played in a private match (scrims): `mode` is its ruleset, if read.
+    /// Never ranked, whatever the ruleset.
+    #[serde(default)]
+    pub private: bool,
     pub result: Option<EndKind>,
     pub player_name: String,
     pub matches: Vec<Match>,
@@ -204,6 +211,7 @@ impl Session {
             ended_ms: None,
             mode: None,
             tournament: false,
+            private: false,
             result: None,
             player_name: player_name.to_string(),
             matches: Vec::new(),
@@ -279,7 +287,10 @@ impl Session {
                 m.label = LABELS[i].to_string();
             }
         }
-        if ranked_mode {
+        if self.private {
+            // A private match on the ranked ruleset has its rounds, not RS.
+            self.ranked = None;
+        } else if ranked_mode {
             let standing = self.ranked_standing();
             let r = self.ranked.get_or_insert_with(Default::default);
             r.placement_standing = standing;
@@ -318,7 +329,7 @@ impl Session {
         // The mode is read from the loading screen or the results screens;
         // when both were missed, a single round with three teams can only be
         // Quick Cash (Bank It and tournaments have four, others two).
-        if self.mode.is_none() && !self.tournament && self.ranked.is_none() && self.matches.len() == 1 && self.matches[0].ended_ms.is_some() && self.matches[0].lobby.teams.len() == 3 {
+        if self.mode.is_none() && !self.private && !self.tournament && self.ranked.is_none() && self.matches.len() == 1 && self.matches[0].ended_ms.is_some() && self.matches[0].lobby.teams.len() == 3 {
             self.mode = Some("Quick Cash".into());
         }
         if self.map.is_none() {
@@ -582,6 +593,8 @@ pub struct SessionManager {
     menu_since: Option<i64>,
     pending_round: Option<(String, Option<u8>, i64)>,
     pending_mode: Option<(String, bool, i64)>,
+    /// When a private-match screen was last read with no game going.
+    pending_private: Option<i64>,
     /// Ranked RS table seen on the intro screen before the session started.
     pending_ranked_table: Option<(Vec<Option<i32>>, Option<String>, i64)>,
     pending_map: Option<(String, i64)>,
@@ -615,6 +628,7 @@ impl SessionManager {
             menu_since: None,
             pending_round: None,
             pending_mode: None,
+            pending_private: None,
             pending_ranked_table: None,
             pending_map: None,
             mode_in_match: false,
@@ -654,6 +668,9 @@ impl SessionManager {
                     s.mode = Some(name);
                     s.tournament |= tour;
                 }
+            }
+            if self.pending_private.take().is_some_and(|pt| t - pt < 5 * 60_000) {
+                s.private = true;
             }
             if let Some((table, skill, tt)) = self.pending_ranked_table.take() {
                 if t - tt < 5 * 60_000 {
@@ -873,6 +890,10 @@ impl SessionManager {
                     self.pending_round = Some((label.clone(), *number, *t));
                 }
             }
+            Signal::Mode { t, name, .. } if name == PRIVATE_MATCH => match self.session.as_mut() {
+                Some(s) => s.private = true,
+                None => self.pending_private = Some(*t),
+            },
             Signal::Mode { t, name, tournament } => {
                 if let Some(s) = self.session.as_mut() {
                     // A reading from before the match (menus, playlist tiles)
@@ -1147,6 +1168,7 @@ impl SessionManager {
         self.finalize_requested = false;
         self.pending_round = None;
         self.pending_mode = None;
+        self.pending_private = None;
         Some(s)
     }
 
@@ -1591,6 +1613,43 @@ mod tests {
         assert_eq!(s.totals.elims, 1);
         assert_eq!(s.totals.deaths, 1);
         assert!(m.session.is_none());
+    }
+
+    /// A scrim: the private lobby is read before the game starts, then the
+    /// ranked ruleset. It's played like ranked (three knockout rounds) but
+    /// keeps no RS, and the game after it is public again.
+    #[test]
+    fn private_match_on_the_ranked_ruleset() {
+        let mut m = sm();
+        m.on_signal(&Signal::Mode { t: 0, name: PRIVATE_MATCH.into(), tournament: false });
+        m.on_signal(&Signal::Mode { t: 60_000, name: "Ranked".into(), tournament: true });
+        m.on_signal(&Signal::RoundBanner { t: 70_000, label: "Round 1".into(), number: Some(1) });
+        hud(&mut m, 80_000, 600_000);
+        m.on_signal(&Signal::PlayerRs { t: 90_000, rs: 27_814 });
+        m.on_signal(&Signal::MatchEnd { t: 605_000, kind: EndKind::Advance, text: "QUALIFIED".into() });
+        m.on_signal(&Signal::RoundBanner { t: 700_000, label: "Round 2".into(), number: Some(2) });
+        hud(&mut m, 710_000, 1_300_000);
+        m.on_signal(&Signal::MatchEnd { t: 1_305_000, kind: EndKind::Victory, text: "VICTORY".into() });
+        let s = m.finalize(1_400_000, FinalizeReason::TournamentOver).unwrap();
+        assert!(s.private && s.tournament);
+        assert_eq!(s.mode.as_deref(), Some("Ranked"));
+        assert_eq!(s.matches[0].label, "Knockout Round 1");
+        assert!(s.ranked.is_none(), "{:?}", s.ranked);
+        assert!(!crate::ranked::is_ranked(&s));
+
+        // A private read long before the next game doesn't carry over.
+        m.on_signal(&Signal::Mode { t: 1_500_000, name: PRIVATE_MATCH.into(), tournament: false });
+        m.on_signal(&Signal::Mode { t: 1_500_000 + 6 * 60_000, name: "Quick Cash".into(), tournament: false });
+        hud(&mut m, 1_500_000 + 7 * 60_000, 1_500_000 + 9 * 60_000);
+        let s = m.finalize(1_500_000 + 10 * 60_000, FinalizeReason::GameClosed).unwrap();
+        assert!(!s.private);
+        assert_eq!(s.mode.as_deref(), Some("Quick Cash"));
+
+        // Read mid-game (the results header) it marks that game.
+        hud(&mut m, 3_000_000, 3_300_000);
+        m.on_signal(&Signal::Mode { t: 3_310_000, name: PRIVATE_MATCH.into(), tournament: false });
+        let s = m.finalize(3_400_000, FinalizeReason::GameClosed).unwrap();
+        assert!(s.private && s.mode.is_none());
     }
 
     #[test]

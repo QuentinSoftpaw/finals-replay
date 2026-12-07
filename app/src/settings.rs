@@ -26,8 +26,9 @@ pub enum RecordFilter {
     Custom,
 }
 
-/// Game modes the app can tell apart (as `detector` names them).
-pub const GAME_MODES: [&str; 10] = ["Ranked", "World Tour", "Quick Cash", "Bank It", "Power Shift", "Team Deathmatch", "Terminal Attack", "Head 2 Head", "Point Break", "Practice Range"];
+/// Game modes as the game's playlist menu lists them (named as `detector`
+/// stores them: Ranked Cashout is "Ranked").
+pub const GAME_MODES: [&str; 11] = ["Ranked", "Cashout", "Cashout (Bots)", "Quick Cash (Bots)", "Quick Cash", "Solo Showdown", "Point Break", "Power Shift", "Team Deathmatch", "Practice Range", "Private Match"];
 
 /// Which capture/encode pipeline records footage.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -80,6 +81,9 @@ pub struct Settings {
     pub mic_device: String,
     /// Its name when chosen, to show while it's unplugged.
     pub mic_device_name: String,
+    /// Microphone volume in the recording, in percent (up to 200).
+    #[serde(default = "full_volume")]
+    pub mic_volume: u32,
     pub recordings_dir: PathBuf,
     /// Footage of the oldest games is deleted beyond this (stats are kept).
     pub storage_cap_gb: f32,
@@ -123,16 +127,30 @@ fn yes() -> bool {
     true
 }
 
+fn full_volume() -> u32 {
+    100
+}
+
 impl Settings {
     /// The microphone to mix in, for `audio::spawn`: none unless both audio
     /// and the mic are on; an empty id is the default device.
-    pub fn mic_choice(&self) -> Option<String> {
-        (self.record_audio && self.record_mic).then(|| self.mic_device.clone())
+    pub fn mic_choice(&self) -> Option<crate::audio::MicSetup> {
+        (self.record_audio && self.record_mic)
+            .then(|| crate::audio::MicSetup { device: self.mic_device.clone(), volume: self.mic_volume })
     }
 
     /// Whether a game of this mode is recorded. An unknown mode is (the mode
     /// is often only read partway through; footage is kept until then).
-    pub fn wants_mode(&self, mode: Option<&str>) -> bool {
+    /// Private matches (scrims) go by "Private Match" whatever their ruleset,
+    /// and are never ranked.
+    pub fn wants_mode(&self, mode: Option<&str>, private: bool) -> bool {
+        if private {
+            return match self.record_filter {
+                RecordFilter::All => true,
+                RecordFilter::Ranked => false,
+                RecordFilter::Custom => self.record_modes.iter().any(|m| m.eq_ignore_ascii_case(crate::session::PRIVATE_MATCH)),
+            };
+        }
         let Some(mode) = mode else { return true };
         let ranked = mode.to_ascii_lowercase().contains("rank");
         match self.record_filter {
@@ -155,6 +173,7 @@ impl Default for Settings {
             record_mic: false,
             mic_device: String::new(),
             mic_device_name: String::new(),
+            mic_volume: 100,
             recordings_dir: videos.join("Finals Replay"),
             storage_cap_gb: 40.0,
             game_process: DEFAULT_GAME_PROCESS.into(),
@@ -167,7 +186,7 @@ impl Default for Settings {
             capture_engine: CaptureEngine::Hardware,
             engine_default: ENGINE_DEFAULT,
             record_filter: RecordFilter::All,
-            record_modes: vec!["Ranked".into(), "World Tour".into()],
+            record_modes: vec!["Ranked".into(), "Cashout".into()],
             start_with_windows: true,
             setup_done: false,
             check_updates: true,
@@ -218,6 +237,15 @@ impl Settings {
         self.storage_cap_gb = self.storage_cap_gb.clamp(2.0, 10_000.0);
         self.diagnostics_cap_gb = self.diagnostics_cap_gb.clamp(0.2, 100.0);
         self.chunk_seconds = self.chunk_seconds.clamp(30, 600);
+        self.mic_volume = self.mic_volume.min(crate::audio_mix::MAX_MIC_VOLUME);
+        // World Tour is now called Cashout.
+        for m in &mut self.record_modes {
+            if m.eq_ignore_ascii_case("World Tour") {
+                *m = "Cashout".into();
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        self.record_modes.retain(|m| seen.insert(m.to_ascii_lowercase()));
         if self.engine_default < ENGINE_DEFAULT {
             self.capture_engine = CaptureEngine::Hardware;
             self.engine_default = ENGINE_DEFAULT;
@@ -282,11 +310,15 @@ mod tests {
         let mut s = Settings::default();
         assert!(!s.record_mic && s.mic_choice().is_none());
         let old: Settings = serde_json::from_str(r#"{"record_audio":true}"#).unwrap();
-        assert!(!old.record_mic && old.mic_device.is_empty());
+        assert!(!old.record_mic && old.mic_device.is_empty() && old.mic_volume == 100);
         s.record_mic = true;
-        assert_eq!(s.mic_choice().as_deref(), Some(""));
+        let dev = |s: &Settings| s.mic_choice().map(|m| m.device);
+        assert_eq!(dev(&s).as_deref(), Some(""));
         s.mic_device = "{0.0.1.00000000}.{abc}".into();
-        assert_eq!(s.mic_choice().as_deref(), Some("{0.0.1.00000000}.{abc}"));
+        assert_eq!(dev(&s).as_deref(), Some("{0.0.1.00000000}.{abc}"));
+        s.mic_volume = 500;
+        let s2 = s.clone().sanitized();
+        assert_eq!(s2.mic_choice().map(|m| m.volume), Some(200), "volume capped");
         s.record_audio = false;
         assert!(s.mic_choice().is_none());
     }
@@ -294,12 +326,24 @@ mod tests {
     #[test]
     fn record_filter_picks_modes() {
         let mut s = Settings::default();
-        assert!(s.wants_mode(Some("Quick Cash")) && s.wants_mode(None));
+        assert!(s.wants_mode(Some("Quick Cash"), false) && s.wants_mode(None, false) && s.wants_mode(Some("Ranked"), true));
         s.record_filter = RecordFilter::Ranked;
-        assert!(s.wants_mode(Some("Ranked")) && !s.wants_mode(Some("Quick Cash")));
-        assert!(s.wants_mode(None), "unknown mode: keep recording until it's read");
+        assert!(s.wants_mode(Some("Ranked"), false) && !s.wants_mode(Some("Quick Cash"), false));
+        assert!(s.wants_mode(None, false), "unknown mode: keep recording until it's read");
+        assert!(!s.wants_mode(Some("Ranked"), true), "a scrim on the ranked ruleset isn't ranked");
         s.record_filter = RecordFilter::Custom;
         s.record_modes = vec!["Quick Cash".into()];
-        assert!(s.wants_mode(Some("Quick Cash")) && !s.wants_mode(Some("Ranked")) && !s.wants_mode(Some("Bank It")));
+        assert!(s.wants_mode(Some("Quick Cash"), false) && !s.wants_mode(Some("Ranked"), false) && !s.wants_mode(Some("Bank It"), false));
+        assert!(!s.wants_mode(Some("Quick Cash"), true), "private matches go by Private Match");
+        s.record_modes = vec!["Private Match".into()];
+        assert!(s.wants_mode(Some("Ranked"), true) && s.wants_mode(None, true) && !s.wants_mode(Some("Ranked"), false));
+    }
+
+    /// Settings saved when Cashout was World Tour pick Cashout.
+    #[test]
+    fn world_tour_is_cashout() {
+        let s = Settings { record_modes: vec!["World Tour".into(), "Cashout".into(), "Ranked".into()], ..Settings::default() }.sanitized();
+        assert_eq!(s.record_modes, vec!["Cashout", "Ranked"]);
+        assert!(crate::settings::GAME_MODES.contains(&"Cashout") && !crate::settings::GAME_MODES.contains(&"World Tour"));
     }
 }

@@ -44,7 +44,19 @@ const gb = (b) => (b < 1e9 ? Math.round(b / 1e6) + " MB" : (b / 1e9).toFixed(b >
 const TIERS = ["Bronze", "Silver", "Gold", "Platinum", "Diamond"];
 const DIV = 2500;
 // Game modes the recorder can tell apart (settings: which games to record).
-const GAME_MODES = ["Ranked", "World Tour", "Quick Cash", "Bank It", "Power Shift", "Team Deathmatch", "Terminal Attack", "Head 2 Head", "Point Break", "Practice Range"];
+// Modes as the game's playlist menu groups them: [stored name, shown name].
+// Private Match covers scrims on any ruleset.
+const MODE_GROUPS = [
+  ["Core modes", "core", [["Ranked", "Ranked Cashout"], ["Cashout", "Cashout"], ["Cashout (Bots)", "Cashout (Bots)"], ["Quick Cash (Bots)", "Quick Cash (Bots)"]]],
+  ["Quickplay", "quick", [["Quick Cash", "Quick Cash"], ["Solo Showdown", "Solo Showdown"], ["Point Break", "Point Break"], ["Power Shift", "Power Shift"], ["Team Deathmatch", "Team Deathmatch"]]],
+  ["Practice", "practice", [["Practice Range", "Practice Range"], ["Private Match", "Private Match"]]],
+];
+const MODE_ICONS = {
+  core: `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.5l7.5 4.3v8.4L12 20.5l-7.5-4.3V7.8z" fill="none" stroke="currentColor" stroke-width="2"/><path d="M12 8.5v7M9.5 10.5h3.8a1.4 1.4 0 0 1 0 2.8h-2.6a1.4 1.4 0 0 0 0 2.8h3.8" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>`,
+  quick: `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13.5 3.5L6 13.5h5.5l-1 7 7.5-10h-5.5z" fill="currentColor"/></svg>`,
+  practice: `<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="7.5" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="12" cy="12" r="3" fill="currentColor"/></svg>`,
+  private: `<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="10.5" width="12" height="9" rx="2" fill="currentColor"/><path d="M8.5 10.5V8a3.5 3.5 0 0 1 7 0v2.5" fill="none" stroke="currentColor" stroke-width="2"/></svg>`,
+};
 function rankAt(rs) {
   const i = Math.max(0, Math.min(19, Math.floor(rs / DIV)));
   const tier = TIERS[Math.floor(i / 4)], div = 4 - (i % 4);
@@ -211,11 +223,19 @@ function resultBadge(s, live) {
     default: return `<span class="badge">—</span>`;
   }
 }
+// A game's mode as the game names it. Private matches (scrims) lead with
+// that, then the ruleset they were played on.
+function modeName(s, full) {
+  return esc((full && s.mode === "Ranked" ? "Ranked Cashout" : s.mode) || (s.tournament ? "Tournament" : "Match")) + (s.tournament && s.mode && !/tour|rank|cashout/i.test(s.mode) ? " · tournament" : "");
+}
+// In the games list: a private match's ruleset sits under it, small.
 function modeOnly(s) {
-  return esc(s.mode || (s.tournament ? "Tournament" : "Match")) + (s.tournament && s.mode && !/tour|rank/i.test(s.mode) ? " · tournament" : "");
+  if (!s.private) return modeName(s);
+  return `Private Match${s.mode && s.mode !== "Private Match" ? `<small class="rule">${modeName(s)}</small>` : ""}`;
 }
 function modeLabel(s) {
-  return esc(s.mode || (s.tournament ? "Tournament" : "Match")) + (s.tournament && s.mode && !/tour|rank/i.test(s.mode) ? " · tournament" : "") + (s.map ? ` <span class="map">· ${esc(s.map)}</span>` : "");
+  const m = s.private ? `Private Match${s.mode && s.mode !== "Private Match" ? ` · ${modeName(s, true)}` : ""}` : modeName(s, true);
+  return m + (s.map ? ` <span class="map">· ${esc(s.map)}</span>` : "");
 }
 
 // ------------------------------------------------------------- motion
@@ -1923,93 +1943,218 @@ function micOptions(list, chosen, chosenName) {
   return opts.map(([id, name]) => `<option value="${esc(id)}" ${id === (chosen || "") ? "selected" : ""}>${esc(name)}</option>`).join("");
 }
 
+// Settings: one column of numbered sections with a sticky index that follows
+// the scroll. Every change saves at once (text and number fields when they're
+// committed, so a half-typed storage limit never deletes footage). Controls
+// that depend on a toggle sit nested under it and fold away when it's off.
+const QUALITIES = [["low", "Low", "720p30", 1.2], ["medium", "Medium", "900p30", 2.3], ["high", "High", "1080p60", 4.5], ["max", "Max", "1440p120", 18]];
+const SET_ICONS = {
+  play: `<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5.5v13l10-6.5z" fill="currentColor" stroke="none"/></svg>`,
+  stop: `<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="1.5" fill="currentColor" stroke="none"/></svg>`,
+  chev: `<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg>`,
+  check: `<svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>`,
+};
+
 async function renderSettings() {
   const s = (state.settings = await invoke("get_settings"));
-  const q = (k, l, est) => `<button data-q="${k}" class="${s.quality === k ? "active" : ""}">${l}<small>${est}</small></button>`;
   const cup = document.querySelector("#kofi svg")?.outerHTML || "";
-  setPage(`<div class="page"><div class="row" style="margin-bottom:16px"><h1 style="margin:0">Settings</h1><span class="spacer"></span><button class="kofi" id="kofi-full">${cup}<span>Support me on Ko-fi!</span></button></div>
-    <div class="panel"><div class="form">
-      <label class="k" for="f-name">In-game name</label>
-      <div><input id="f-name" type="text" placeholder="e.g. Name#1234" value="${esc(s.player_name)}"/>
-        </div>
+  const sw = (id, on, label) => `<label class="switch"><input type="checkbox" id="${id}" ${on ? "checked" : ""} aria-label="${esc(label)}"/></label>`;
+  const row = (k, c, cls = "") => `<div class="srow ${cls}">${k}<div class="c">${c}</div></div>`;
+  const key = (label, sub, forId) => `<${forId ? `label for="${forId}"` : "span"} class="k">${label}${sub ? `<small>${sub}</small>` : ""}</${forId ? "label" : "span"}>`;
+  const sec = (id, no, title, body) => `<section class="ssec" id="s-${id}"><div class="ssec-h"><span class="no">${no}</span><h2>${title}</h2></div>${body}</section>`;
+  const rf = s.record_filter || "all", vol = s.mic_volume ?? 100;
+  const sections = [
+    sec("rec", "01", "Recording", `<div class="slist">
+      ${row(key("In-game name", "", "f-name"), `<input id="f-name" type="text" placeholder="Name#1234" value="${esc(s.player_name)}"/>`)}
+      <div class="srow stack">${key("Quality")}<div class="qlist" role="radiogroup" aria-label="Quality">${QUALITIES.map(([v, l, res, gb]) => `<label><input type="radio" name="f-q" value="${v}" ${s.quality === v ? "checked" : ""}/><span class="n">${l}</span><span>${res}${v === "max" ? `<span class="w" id="f-qwarn" ${s.quality === "max" ? "" : "hidden"}>FPS cost, very large files</span>` : ""}</span><span class="gb">~${gb} GB/h</span></label>`).join("")}</div></div>
+      <div class="srow stack"><div class="srow-top">${key("Games to record")}<div class="seg" id="f-rf" role="radiogroup" aria-label="Games to record">${["all", "ranked", "custom"].map((v) => `<button type="button" data-rf="${v}" role="radio" aria-checked="${rf === v}" class="${rf === v ? "active" : ""}">${{ all: "All", ranked: "Ranked only", custom: "Custom" }[v]}</button>`).join("")}</div></div>
+        <div class="modes" id="f-modes" ${rf === "custom" ? "" : "hidden"}>${MODE_GROUPS.map(([title, kind, modes]) => `<div class="mgroup ${kind}"><div class="mg-h">${title}</div>${modes.map(([v, l]) => `<label class="mpick"><span class="mi">${MODE_ICONS[v === "Private Match" ? "private" : kind]}</span><span class="mn">${esc(l)}</span><input type="checkbox" value="${esc(v)}" ${(s.record_modes || ["Ranked", "Cashout"]).some((m) => m === v || (v === "Cashout" && m === "World Tour")) ? "checked" : ""}/><span class="mc" aria-hidden="true"></span></label>`).join("")}</div>`).join("")}</div></div>
+    </div>`),
+    sec("audio", "02", "Audio", `<div class="slist">
+      ${row(key("Game audio"), sw("f-audio", s.record_audio, "Game audio"))}
+      <div class="kids" id="k-audio"><div>
+        ${row(key("Microphone"), sw("f-mic", s.record_mic, "Microphone"))}
+        <div class="kids" id="k-mic"><div>
+          ${row(key("Device", "", "f-mic-dev"), `<select id="f-mic-dev">${micOptions([], s.mic_device, s.mic_device_name)}</select>`)}
+          ${row(key("Volume", "", "f-mic-vol"), `<input type="range" class="rng" id="f-mic-vol" min="0" max="200" step="5" value="${vol}"/><output id="f-mic-pct">${vol}%</output>`, "mvol")}
+          ${row(key("Test"), `<button class="btn" id="mic-test" aria-expanded="false"></button>`)}
+          <div class="mon" id="mic-mon"><div><div class="mon-in"><canvas id="mic-wave" role="img" aria-label="Microphone level"></canvas><div class="pk"><b id="mic-pk">0%</b>Peak</div></div></div></div>
+        </div></div>
+      </div></div>
+    </div>`),
+    sec("storage", "03", "Storage", `<div class="slist">
+      ${row(key("Storage limit", "", "f-cap"), `<input id="f-cap" class="num-in" type="number" min="2" step="5" value="${s.storage_cap_gb}"/><span class="unit">GB</span>`)}
+      <div class="srow usage-row"><div class="usage"><div class="bar"><i id="f-ubar"></i></div><div class="lab"><span id="f-ulab"></span><span id="f-uhrs"></span></div></div></div>
+      ${row(key("Recordings folder", "", "f-dir"), `<input id="f-dir" type="text" value="${esc(s.recordings_dir)}"/><button class="btn" id="open-dir">Open</button>`)}
+    </div>`),
+    sec("reports", "04", "Reports", `<div class="slist">
+      ${row(key("Top 500", "Diamond 1 RS vs. public leaderboard"), sw("f-top500", s.top500 !== false, "Top 500"))}
+      ${row(key("Jump lead-in", "", "f-lead"), `<input id="f-lead" class="num-in" type="number" min="0" max="30" step="1" value="${s.lead_in_s ?? 5}"/><span class="unit">s</span>`)}
+      ${row(key("Diagnostics captures", "Screenshots and text-recognition logs"), sw("f-diag", s.diagnostics, "Diagnostics captures"))}
+    </div>`),
+    sec("app", "05", "App", `<div class="slist">
+      ${row(key("Start with Windows", "In the tray"), sw("f-startup", s.start_with_windows, "Start with Windows"))}
+      ${row(key("Close to tray", "Keeps recording; reopens on your last game"), sw("f-tray", s.close_to_tray, "Close to tray"))}
+      ${row(`<span class="k">Check for updates<small id="f-version"></small></span>`, `<button class="btn small ghost" id="check-update">Check now</button>${sw("f-updates", s.check_updates !== false, "Check for updates")}`)}
+    </div>`),
+    sec("adv", "06", "Advanced", `<button class="disc" id="adv-disc" aria-expanded="false" aria-controls="adv">${SET_ICONS.chev}<span id="adv-l">Show</span></button>
+      <div class="slist" id="adv" hidden>
+        ${row(key("Game executable", "", "f-proc"), `<input id="f-proc" type="text" value="${esc(s.game_process)}" style="width:200px"/>`)}
+        ${row(key("Chunk length", "", "f-chunk"), `<input id="f-chunk" class="num-in" type="number" min="30" max="600" step="30" value="${s.chunk_seconds}"/><span class="unit">s</span>`)}
+        ${row(key("Capture engine"), `<div class="seg" id="f-engine" role="radiogroup" aria-label="Capture engine">${[["hardware", "Hardware"], ["standard", "Standard"]].map(([v, l]) => `<button type="button" data-v="${v}" role="radio" aria-checked="${(s.capture_engine === "standard" ? "standard" : "hardware") === v}" class="${(s.capture_engine === "standard" ? "standard" : "hardware") === v ? "active" : ""}">${l}</button>`).join("")}</div>`)}
+        ${row(key("Detection profile"), `<button class="btn" id="open-cfg">Open config folder</button>`)}
+        ${row(key("Overhead", "About 11 min in game"), `<button class="btn" id="run-overhead">Measure overhead</button>`)}
+      </div>`),
+  ];
+  setPage(`<div class="page sc"><div class="sc-head"><h1>Settings</h1><button class="kofi" id="kofi-full">${cup}<span>Support me on Ko-fi!</span></button></div>
+    <nav class="sidx" aria-label="Settings sections"><div class="sidx-in" id="sidx">${[["rec", "Recording"], ["audio", "Audio"], ["storage", "Storage"], ["reports", "Reports"], ["app", "App"], ["adv", "Advanced"]].map(([id, l], i) => `<a href="#s-${id}" class="${i ? "" : "on"}">${l}</a>`).join("")}<span class="ind" id="sidx-ind"></span></div><span class="saved-tag" id="saved" role="status"></span></nav>
+    ${sections.join("")}</div>`);
 
-      <label class="k">Recording quality</label>
-      <div><div class="seg" id="f-q">${q("low", "Low", "720p30 · ~1.2 GB/h")}${q("medium", "Medium", "900p30 · ~2.3 GB/h")}${q("high", "High", "1080p60 · ~4.5 GB/h")}${q("max", "Max", "1440p120 · ~18 GB/h")}</div>
-        <div class="q-warn" id="f-qwarn" ${s.quality === "max" ? "" : "hidden"}>Not recommended: very large files, and it can cost in-game FPS.</div></div>
+  // Saving: the whole form, whenever anything is committed.
+  let quality = s.quality, recordFilter = rf, engine = s.capture_engine === "standard" ? "standard" : "hardware";
+  const savedTag = $("#saved");
+  const flash = (html, err) => { savedTag.innerHTML = html; savedTag.classList.toggle("err", !!err); savedTag.classList.add("show"); clearTimeout(flash.t); if (!err) flash.t = setTimeout(() => savedTag.classList.remove("show"), 1600); };
+  const collect = () => {
+    const dev = $("#f-mic-dev");
+    return { ...state.settings, player_name: $("#f-name").value.trim(), quality, storage_cap_gb: Number($("#f-cap").value) || 40, recordings_dir: $("#f-dir").value.trim(), record_audio: $("#f-audio").checked, record_mic: $("#f-mic").checked, mic_device: dev.value, mic_device_name: dev.value ? dev.selectedOptions[0]?.textContent || "" : "", mic_volume: Number($("#f-mic-vol").value), diagnostics: $("#f-diag").checked, close_to_tray: $("#f-tray").checked, start_with_windows: $("#f-startup").checked, check_updates: $("#f-updates").checked, top500: $("#f-top500").checked, lead_in_s: Math.max(0, Math.min(30, Number($("#f-lead").value) || 0)), game_process: $("#f-proc").value.trim() || "Discovery*.exe", chunk_seconds: Number($("#f-chunk").value) || 120, capture_engine: engine, record_filter: recordFilter, record_modes: $$("#f-modes input:checked").map((i) => i.value) };
+  };
+  // Saves run one at a time, the latest form winning.
+  let saving = null, again = false;
+  const save = async () => {
+    if (saving) { again = true; return; }
+    saving = (async () => {
+      do {
+        again = false;
+        try {
+          state.settings = await invoke("save_settings", { settings: collect() });
+          flash(`${SET_ICONS.check}<span>Saved</span>`);
+        } catch (e) { flash(`<span>${esc(e)}</span>`, true); }
+      } while (again);
+    })();
+    await saving; saving = null;
+  };
+  const page = $(".sc");
+  page.addEventListener("change", (e) => { if (e.target.matches("input, select") && !e.target.closest(".qlist")) save(); });
 
-      <label class="k" id="record-k">Games to record</label>
-      <div><div class="seg" id="f-rf" role="radiogroup" aria-labelledby="record-k">${["all", "ranked", "custom"].map((v) => `<button type="button" data-rf="${v}" role="radio" aria-checked="${(s.record_filter || "all") === v}" class="${(s.record_filter || "all") === v ? "active" : ""}">${{ all: "All", ranked: "Ranked only", custom: "Custom" }[v]}</button>`).join("")}</div>
-        <div class="mode-picks" id="f-modes" ${(s.record_filter || "all") === "custom" ? "" : "hidden"}>${GAME_MODES.map((m) => `<label class="switch"><input type="checkbox" value="${esc(m)}" ${(s.record_modes || ["Ranked", "World Tour"]).includes(m) ? "checked" : ""}/> <span>${esc(m)}</span></label>`).join("")}</div>
-        </div>
+  // Section index: follows the scroll; clicking jumps.
+  const main = document.querySelector("main"), links = $$("#sidx a"), secs = links.map((a) => $(a.getAttribute("href")));
+  const mark = (a) => { links.forEach((x) => x.classList.toggle("on", x === a)); const ind = $("#sidx-ind"); ind.style.width = a.offsetWidth + "px"; ind.style.transform = `translateX(${a.offsetLeft}px)`; };
+  const spy = () => {
+    if (!document.body.contains(page)) { main.removeEventListener("scroll", spy); window.removeEventListener("resize", spy); return; }
+    const top = main.getBoundingClientRect().top + 120;
+    let cur = secs[0];
+    secs.forEach((x) => { if (x.getBoundingClientRect().top <= top) cur = x; });
+    if (main.scrollTop + main.clientHeight >= main.scrollHeight - 4) cur = secs[secs.length - 1];
+    mark(links[secs.indexOf(cur)]);
+  };
+  main.addEventListener("scroll", spy, { passive: true }); window.addEventListener("resize", spy);
+  links.forEach((a) => (a.onclick = (e) => { e.preventDefault(); const x = $(a.getAttribute("href")); main.scrollTo({ top: main.scrollTop + x.getBoundingClientRect().top - main.getBoundingClientRect().top - 48, behavior: "smooth" }); }));
+  requestAnimationFrame(spy);
 
-      <label class="k" for="f-cap">Storage limit</label>
-      <div><div class="row"><input id="f-cap" type="number" min="2" step="5" value="${s.storage_cap_gb}" style="width:120px"/><span class="sub">GB</span></div>
-        </div>
-
-      <label class="k" for="f-dir">Recordings folder</label>
-      <div><div class="row"><input id="f-dir" type="text" value="${esc(s.recordings_dir)}"/><button class="btn" id="open-dir">Open</button></div></div>
-
-      <label class="k">Game audio</label>
-      <div><label class="switch"><input type="checkbox" id="f-audio" ${s.record_audio ? "checked" : ""}/> <span>Record system audio</span></label></div>
-
-      <label class="k" for="f-mic-dev">Microphone</label>
-      <div><div class="row mic-row"><label class="switch"><input type="checkbox" id="f-mic" ${s.record_mic ? "checked" : ""}/> <span>Record microphone</span></label>
-        <select id="f-mic-dev">${micOptions([], s.mic_device, s.mic_device_name)}</select></div></div>
-
-      <label class="k">Diagnostics captures</label>
-      <div><label class="switch"><input type="checkbox" id="f-diag" ${s.diagnostics ? "checked" : ""}/> <span>Save screenshots and text-recognition logs during games</span></label>
-        </div>
-
-      <label class="k">Top 500</label>
-      <div><label class="switch"><input type="checkbox" id="f-top500" ${s.top500 !== false ? "checked" : ""}/> <span>In Diamond 1, show where your RS places you against the public leaderboard</span></label>
-        </div>
-
-      <label class="k" for="f-lead">Jump lead-in</label>
-      <div><div class="row"><input id="f-lead" type="number" min="0" max="30" step="1" value="${s.lead_in_s ?? 5}" style="width:120px"/><span class="sub">seconds of footage before an event when you jump to it</span></div></div>
-
-      <label class="k">Startup</label>
-      <div><label class="switch"><input type="checkbox" id="f-startup" ${s.start_with_windows ? "checked" : ""}/> <span>Start with Windows, in the tray</span></label>
-        </div>
-
-      <label class="k">Updates</label>
-      <div><div class="row"><label class="switch"><input type="checkbox" id="f-updates" ${s.check_updates !== false ? "checked" : ""}/> <span>Check for new versions</span></label><span class="spacer"></span><span class="sub" id="f-version"></span><button class="btn small ghost" id="check-update">Check now</button></div>
-        </div>
-
-      <label class="k">Window</label>
-      <div><label class="switch"><input type="checkbox" id="f-tray" ${s.close_to_tray ? "checked" : ""}/> <span>Closing the window keeps recording in the tray, and reopens on your last game when THE FINALS closes (best for game performance)</span></label>
-        </div>
-    </div>
-    <details class="adv"><summary>Advanced</summary><div class="form" style="margin-top:10px">
-      <label class="k" for="f-proc">Game executable</label>
-      <div><input id="f-proc" type="text" value="${esc(s.game_process)}" style="max-width:240px"/></div>
-      <label class="k" for="f-chunk">Chunk length</label>
-      <div><div class="row"><input id="f-chunk" type="number" min="30" max="600" step="30" value="${s.chunk_seconds}" style="width:120px"/><span class="sub">seconds</span></div></div>
-      <label class="k" for="f-engine">Capture engine</label>
-      <div><select id="f-engine" style="max-width:240px">
-        <option value="hardware" ${s.capture_engine !== "standard" ? "selected" : ""}>Hardware</option>
-        <option value="standard" ${s.capture_engine === "standard" ? "selected" : ""}>Standard</option>
-      </select></div>
-      <label class="k">Detection profile</label>
-      <div><button class="btn" id="open-cfg">Open config folder</button></div>
-
-      <label class="k">Overhead</label>
-      <div><button class="btn" id="run-overhead" title="About 11 minutes in game, with the in-game performance overlay on. No report is saved for that game.">Measure overhead</button></div>
-    </div></details>
-    <div class="row" style="margin-top:18px"><span class="spacer"></span><span class="note" id="saved"></span><button class="btn primary" id="save">Save</button></div>
-    </div></div>`);
-  let quality = s.quality;
-  $$("#f-q button").forEach((b) => (b.onclick = () => { quality = b.dataset.q; $$("#f-q button").forEach((x) => x.classList.toggle("active", x === b)); $("#f-qwarn").hidden = quality !== "max"; }));
-  let recordFilter = s.record_filter || "all";
+  // Recording.
+  $$(".qlist input").forEach((i) => (i.onchange = () => { quality = i.value; $("#f-qwarn").hidden = quality !== "max"; usage(); save(); }));
   $$("#f-rf button").forEach((b) => (b.onclick = () => {
     recordFilter = b.dataset.rf;
     $$("#f-rf button").forEach((x) => { x.classList.toggle("active", x === b); x.setAttribute("aria-checked", String(x === b)); });
     $("#f-modes").hidden = recordFilter !== "custom";
+    save();
   }));
-  const micSync = () => { const a = $("#f-audio").checked; $("#f-mic").disabled = !a; $("#f-mic-dev").disabled = !a || !$("#f-mic").checked; };
-  $("#f-audio").onchange = micSync; $("#f-mic").onchange = micSync; micSync();
+  $$("#f-engine button").forEach((b) => (b.onclick = () => {
+    if (engine === b.dataset.v) return;
+    engine = b.dataset.v;
+    $$("#f-engine button").forEach((x) => { x.classList.toggle("active", x === b); x.setAttribute("aria-checked", String(x === b)); });
+    save();
+  }));
+
+  // Audio: the mic folds away under game audio; its device, volume and test
+  // under the mic. Test plays the mic back at the chosen volume.
+  const cv = $("#mic-wave"), ctx = cv.getContext("2d"), hist = [];
+  let peak = 0;
+  const drawWave = () => {
+    const dpr = devicePixelRatio || 1, w = cv.clientWidth, h = cv.clientHeight;
+    if (!w) return;
+    if (cv.width !== Math.round(w * dpr)) { cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr); }
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, w, h);
+    const bw = 3, gap = 2, n = Math.floor(w / (bw + gap));
+    while (hist.length > n) hist.shift();
+    ctx.fillStyle = "rgba(255,255,255,.06)"; ctx.fillRect(0, h / 2 - 0.5, w, 1);
+    hist.forEach((v, i) => {
+      const bh = Math.max(2, v * h), x = w - (hist.length - i) * (bw + gap);
+      ctx.fillStyle = v > 0.9 ? "#ff5d5d" : v > 0.7 ? "#e9c53b" : "#3fd38a";
+      ctx.globalAlpha = 0.35 + 0.65 * (i / hist.length);
+      ctx.fillRect(x, (h - bh) / 2, bw, bh);
+    });
+    ctx.globalAlpha = 1;
+  };
+  const micTest = {
+    on: false, last: 0,
+    async start() {
+      try { await invoke("mic_test_start", { device: $("#f-mic-dev").value, volume: Number($("#f-mic-vol").value) }); } catch (e) { toast(esc(e)); return; }
+      if (!this.on) { hist.length = 0; peak = 0; $("#mic-pk").textContent = "0%"; }
+      this.on = true; this.ui(); this.tick();
+    },
+    stop() {
+      if (!this.on) return;
+      this.on = false; invoke("mic_test_stop").catch(() => {});
+      this.ui();
+    },
+    ui() {
+      const b = $("#mic-test"); if (!b) return;
+      b.innerHTML = this.on ? `${SET_ICONS.stop}Stop` : `${SET_ICONS.play}Test`;
+      b.classList.toggle("live", this.on); b.setAttribute("aria-expanded", String(this.on));
+      $("#mic-mon").classList.toggle("open", this.on);
+    },
+    async tick() {
+      if (!this.on) return;
+      // Stops once the Settings page is gone.
+      if (!document.body.contains(cv)) { this.stop(); return; }
+      const now = performance.now();
+      if (now - this.last >= 50) {
+        this.last = now;
+        const l = await invoke("mic_test_level").catch(() => null);
+        if (!this.on) return;
+        if (l == null) { this.stop(); return; }
+        hist.push(l); peak = Math.max(peak, l);
+        $("#mic-pk").textContent = `${Math.round(peak * 100)}%`;
+        drawWave();
+      }
+      requestAnimationFrame(() => this.tick());
+    },
+  };
+  const micSync = () => {
+    const a = $("#f-audio").checked, m = $("#f-mic").checked;
+    $("#k-audio").classList.toggle("fold", !a);
+    $("#k-mic").classList.toggle("fold", !m);
+    // Folded controls leave the tab order.
+    $("#k-audio").inert = !a; $("#k-mic").inert = !a || !m;
+    if (!a || !m) micTest.stop();
+  };
+  $("#f-audio").addEventListener("change", micSync); $("#f-mic").addEventListener("change", micSync); micSync(); micTest.ui();
+  $("#mic-test").onclick = () => (micTest.on ? micTest.stop() : micTest.start());
+  const volFill = () => { const v = $("#f-mic-vol"); v.style.setProperty("--v", `${v.value / 2}%`); $("#f-mic-pct").textContent = `${v.value}%`; return Number(v.value); };
+  volFill();
+  $("#f-mic-vol").oninput = () => { const v = volFill(); if (micTest.on) invoke("mic_test_volume", { volume: v }).catch(() => {}); };
+  $("#f-mic-dev").addEventListener("change", () => { if (micTest.on) micTest.start(); });
   invoke("list_mics").then((list) => { const sel = $("#f-mic-dev"); if (sel && list) { const v = sel.value, name = sel.selectedOptions[0]?.textContent || ""; sel.innerHTML = micOptions(list, v, name); } }).catch(() => {});
+
+  // Storage: footage held against the limit, and about how many hours fit.
+  const usage = () => {
+    if (!document.body.contains(page)) return;
+    const cap = Math.max(2, Number($("#f-cap").value) || 0), used = state.status?.footage_gb ?? 0, gb = QUALITIES.find((x) => x[0] === quality)?.[3] || 1.2;
+    $("#f-ubar").style.width = `${Math.min(100, (used / cap) * 100)}%`;
+    $("#f-ulab").textContent = `${used.toFixed(1)} of ${cap} GB used`;
+    $("#f-uhrs").textContent = `≈ ${Math.floor(cap / gb)} h at ${QUALITIES.find((x) => x[0] === quality)?.[1] || ""}`;
+  };
+  $("#f-cap").addEventListener("input", usage); usage();
   $("#open-dir").onclick = () => invoke("open_path", { path: $("#f-dir").value });
+
+  // Advanced.
+  $("#adv-disc").onclick = () => { const o = $("#adv").hidden; $("#adv").hidden = !o; $("#adv-disc").setAttribute("aria-expanded", String(o)); $("#adv-l").textContent = o ? "Hide" : "Show"; spy(); };
   $("#open-cfg").onclick = () => invoke("open_config_dir");
+  $("#run-overhead").onclick = async () => {
+    try { await invoke("start_overhead_test"); toast("Measuring overhead for the next 11 minutes."); } catch (err) { toast(esc(err)); }
+  };
+
   $("#kofi-full").onclick = () => invoke("open_support").catch(() => {});
   invoke("app_version").then((v) => { if (v && $("#f-version")) $("#f-version").textContent = `Version ${v}`; }).catch(() => {});
   $("#check-update").onclick = async (e) => {
@@ -2017,14 +2162,6 @@ async function renderSettings() {
     try { const u = await invoke("check_update"); setUpdate(u); if (u) showUpdate(); else toast("Finals Replay is up to date."); }
     catch (err) { toast(esc(err)); }
     b.disabled = false;
-  };
-  $("#run-overhead").onclick = async () => {
-    try { await invoke("start_overhead_test"); toast("Measuring overhead for the next 11 minutes."); } catch (err) { toast(esc(err)); }
-  };
-  $("#save").onclick = async () => {
-    const next = { ...s, player_name: $("#f-name").value.trim(), quality, storage_cap_gb: Number($("#f-cap").value) || 40, recordings_dir: $("#f-dir").value.trim(), record_audio: $("#f-audio").checked, record_mic: $("#f-mic").checked, mic_device: $("#f-mic-dev").value, mic_device_name: $("#f-mic-dev").value ? $("#f-mic-dev").selectedOptions[0]?.textContent || "" : "", diagnostics: $("#f-diag").checked, close_to_tray: $("#f-tray").checked, start_with_windows: $("#f-startup").checked, check_updates: $("#f-updates").checked, top500: $("#f-top500").checked, lead_in_s: Math.max(0, Math.min(30, Number($("#f-lead").value) || 0)), game_process: $("#f-proc").value.trim() || "Discovery*.exe", chunk_seconds: Number($("#f-chunk").value) || 120, capture_engine: $("#f-engine").value, record_filter: recordFilter, record_modes: $$("#f-modes input:checked").map((i) => i.value) };
-    try { state.settings = await invoke("save_settings", { settings: next }); $("#saved").textContent = "Saved"; setTimeout(() => ($("#saved").textContent = ""), 2000); }
-    catch (e) { $("#saved").textContent = String(e); }
   };
 }
 
@@ -2179,6 +2316,7 @@ async function boot() {
 var MockBackend = (() => {
   const now = Date.now();
   const mockListeners = {};
+  let mockMic = null;
   const mkEv = (id, t, kind, status, detail, source = "killfeed", extra = {}) => ({ id, t_ms: t, kind, status, detail, source, confidence: 0.8, range_start_ms: null, user_locked: false, ...extra });
   const s0 = now - 3 * 3600e3;
   const st = (e, d, a, r, cal, cash) => ({ elims: e, deaths: d, assists: a, revives: r, combat: cal ? 3120 : null, support: cal ? 900 : null, objective: cal ? 1500 : null, team_cash: cash, calibrated: cal, ocr_elims: e, ocr_deaths: d, scoreboard_reads: cal ? 2 : 0 });
@@ -2201,12 +2339,13 @@ var MockBackend = (() => {
     history.push({ id: session.id, started_ms: s0, map: "Monaco", mode: "Ranked", placement: 2, rs_before: last, total: session.ranked.total, base: 800, perf_bonus: 45, rs_after: last + session.ranked.total, has_report: true }); }
   session.map = "Monaco";
   const summaries = [{ id: session.id, started_ms: s0, ended_ms: session.ended_ms, mode: "Ranked", tournament: true, result: "out", matches: 2, totals: session.totals, footage_deleted: false, footage_bytes: 7.3e8, ranked: session.ranked, map: "Nozomi Citadel" },
+    { id: "2026-11-26_10-55-00", started_ms: s0 - 0.6 * 3600e3, ended_ms: s0 - 0.6 * 3600e3 + 24 * 60e3, mode: "Ranked", private: true, tournament: true, result: "victory", matches: 2, totals: st(11, 5, 4, 2, true, 30000), footage_deleted: false, footage_bytes: 6.4e8, map: "Monaco" },
     { id: "2026-11-26_10-10-00", started_ms: s0 - 1 * 3600e3, ended_ms: s0 - 1 * 3600e3 + 14 * 60e3, mode: "Quick Cash", tournament: false, result: "defeat", matches: 1, totals: st(10, 13, 2, 1, true, 12000), footage_deleted: false, footage_bytes: 4.1e8, map: "Fangwai City" },
     { id: "2026-11-26_10-40-00", started_ms: s0 - 1.5 * 3600e3, ended_ms: s0 - 1.5 * 3600e3 + 16 * 60e3, mode: "Quick Cash", tournament: false, result: "victory", matches: 1, totals: st(12, 8, 5, 3, true, 20000), footage_deleted: false, footage_bytes: 4.9e8, map: "Galaxy Estates" },
     { id: "2026-11-26_09-30-00", started_ms: s0 - 2 * 3600e3, ended_ms: s0 - 2 * 3600e3 + 31 * 60e3, mode: "Ranked", tournament: true, result: "victory", matches: 3, totals: st(14, 6, 5, 3, true, 41000), footage_deleted: false, footage_bytes: 9.1e8, ranked: rk(1, 120), map: "Kyoto 1568" },
     { id: "2026-11-26_08-50-00", started_ms: s0 - 3 * 3600e3, ended_ms: s0 - 3 * 3600e3 + 18 * 60e3, mode: "Ranked", tournament: true, result: "out", matches: 2, totals: st(6, 7, 1, 0, true, 9000), footage_deleted: false, footage_bytes: 5.2e8, ranked: rk(3, null), map: "Seoul" },
     { id: "2026-11-25_20-00-00", started_ms: now - 30 * 3600e3, ended_ms: now - 30 * 3600e3 + 14 * 60e3, mode: "Quick Cash", tournament: false, result: "victory", matches: 1, totals: st(9, 3, 4, 2, true, 7000), footage_deleted: true, footage_bytes: 0 }];
-  let settings = { player_name: "", quality: "low", record_audio: true, record_mic: false, mic_device: "", mic_device_name: "", recordings_dir: "C:\\Users\\you\\Videos\\Finals Replay", storage_cap_gb: 40, game_process: "Discovery*.exe", diagnostics: true, diagnostics_cap_gb: 3, chunk_seconds: 120, close_to_tray: true, start_with_windows: true, check_updates: true, setup_done: !new URLSearchParams(location.search).has("setup") };
+  let settings = { player_name: "", quality: "low", record_audio: true, record_mic: false, mic_device: "", mic_device_name: "", mic_volume: 100, recordings_dir: "C:\\Users\\you\\Videos\\Finals Replay", storage_cap_gb: 40, game_process: "Discovery*.exe", diagnostics: true, diagnostics_cap_gb: 3, chunk_seconds: 120, close_to_tray: true, start_with_windows: true, check_updates: true, setup_done: !new URLSearchParams(location.search).has("setup") };
   const status = { game_running: true, capturing: true, recording: true, phase: "in_match", errors: [], footage_gb: 3.4, cap_gb: 40, frames_encoded: 1000, perf: { engine: "hardware", frames: 3600, cb_avg_us: 210, cb_max_us: 1900, wait_avg_us: 0, wait_max_us: 0, queue_avg: 0.4, queue_max: 3, duplicated: 0, dropped: 0 }, engine_fallback: false, ocr_ms: 22, ocr_ok: true, player_name_missing: true, diagnostics: true, last_frame_age_ms: 30, profile_warning: null,
     live: { id: "live", started_ms: now - 9 * 60e3, mode: "World Tour", tournament: true, matches: [{ label: "Round 1", ended: true, stats: st(3, 1, 1, 0, true, 12000) }, { label: "Round 2", ended: false, stats: st(1, 0, 0, 1, false, null) }], totals: st(4, 1, 1, 1, true, 12000), recent: [[now - 60e3, "elim", "VICTIM99"], [now - 200e3, "death", "BADGUY"]] } };
   return {
@@ -2217,6 +2356,10 @@ var MockBackend = (() => {
         case "get_status": return status;
         case "take_open_game": return null;
         case "app_version": return "0.2.0";
+        case "mic_test_start": mockMic = { volume: args.volume, t0: performance.now() }; return null;
+        case "mic_test_stop": mockMic = null; return null;
+        case "mic_test_volume": if (mockMic) mockMic.volume = args.volume; return null;
+        case "mic_test_level": { if (!mockMic) return null; const t = (performance.now() - mockMic.t0) / 1000, talk = Math.max(0, Math.sin(t * 2.3)) * (0.6 + 0.4 * Math.sin(t * 17)); return Math.min(1, talk * mockMic.volume / 100 * 0.85); }
         case "list_mics": return [{ id: "{0.0.1.00000000}.{mic-array}", name: "Microphone Array (Realtek Audio)" }, { id: "{0.0.1.00000000}.{headset}", name: "Headset Microphone (USB Audio)" }];
         case "get_update": case "check_update":
           return new URLSearchParams(location.search).has("update") ? { version: "0.3.0", current: "0.2.0", notes: "- Update from inside the app\n- Faster exports" } : null;

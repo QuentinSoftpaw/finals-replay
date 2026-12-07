@@ -134,20 +134,24 @@
       "\\b(GRAND FINAL)\\b"
     ],
     "tournament_mode": [
+      "\\bCA[S5]H ?OUT ?\\(BOT[S5]\\)",
       "\\bWORLD TOUR\\b",
       "\\bRANKED\\b",
       "\\bTOURNAMENT\\b"
     ],
     "other_mode": [
+      "\\bQUICK ?CA[S5]H ?\\(BOT[S5]\\)",
       "\\bQUICK ?CA[S5]H\\b",
+      "\\bSOLO ?SHOWDOWN\\b",
       "\\bBANK ?IT\\b",
       "\\bPOWER ?SHIFT\\b",
-      "\\bTEAM DEATHMATCH\\b",
-      "\\bTERMINAL ATTACK\\b",
+      "\\bTEAM ?DEATHMATCH\\b",
+      "\\bTERMINAL ?ATTACK\\b",
       "\\bHEAD ?2 ?HEAD\\b",
       "\\bPOINT ?BREAK\\b",
-      "\\bPRACTICE RANGE\\b"
+      "\\bPRACTICE ?RANGE\\b"
     ],
+    "private_match": "\\bPRIVATE ?MATCH\\b",
     "match_end_victory": [
       "\\bVICTORY\\b",
       "\\bCHAMPIONS?\\b",

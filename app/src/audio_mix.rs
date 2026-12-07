@@ -69,6 +69,33 @@ pub fn to_i16(s: f32) -> i16 {
     if s.is_nan() { 0 } else { (s * 32768.0).round().clamp(-32768.0, 32767.0) as i16 }
 }
 
+/// Highest mic volume setting, in percent.
+pub const MAX_MIC_VOLUME: u32 = 200;
+
+/// A mic volume setting (percent) as a sample multiplier.
+pub fn gain_of(volume: u32) -> f32 {
+    volume.min(MAX_MIC_VOLUME) as f32 / 100.0
+}
+
+/// A sample at `gain`, clipped to the s16 range.
+pub fn scale(s: i16, gain: f32) -> i16 {
+    if gain == 1.0 { s } else { (s as f32 * gain).round().clamp(-32768.0, 32767.0) as i16 }
+}
+
+/// Lowest level a meter shows, in dBFS.
+const METER_FLOOR_DB: f32 = -60.0;
+
+/// The loudest sample of `frames` on a meter scale: 0 at -60 dBFS or below,
+/// 1 at full scale, even steps in decibels between.
+pub fn meter_level(frames: &[[i16; 2]]) -> f32 {
+    let peak = frames.iter().flatten().map(|s| s.unsigned_abs()).max().unwrap_or(0);
+    if peak == 0 {
+        return 0.0;
+    }
+    let db = 20.0 * (peak as f32 / 32768.0).log10();
+    ((db - METER_FLOOR_DB) / -METER_FLOOR_DB).clamp(0.0, 1.0)
+}
+
 /// Streaming linear-interpolation resampler for stereo f32 frames. It keeps
 /// the last input frame and the fractional read position between calls, so
 /// feeding a stream in pieces gives the same output as feeding it whole.
@@ -224,9 +251,17 @@ impl MicTimeline {
         self.skipped += n as i64;
     }
 
+    /// Everything held, oldest first, let go of.
+    pub fn take(&mut self) -> Vec<[i16; 2]> {
+        let out: Vec<_> = self.frames.iter().copied().collect();
+        self.drop_front(out.len());
+        out
+    }
+
     /// Adds the mic frames for the span of `pcm` (s16 stereo starting at
-    /// `qpc`) into it, saturating, then lets go of everything up to its end.
-    pub fn mix_into(&mut self, qpc: i64, pcm: &mut [u8]) {
+    /// `qpc`) into it at `gain`, saturating, then lets go of everything up to
+    /// its end.
+    pub fn mix_into(&mut self, qpc: i64, pcm: &mut [u8], gain: f32) {
         let n = pcm.len() / AUDIO_BLOCK as usize;
         if self.frames.is_empty() || n == 0 {
             return;
@@ -239,7 +274,7 @@ impl MicTimeline {
             }
             let Some(m) = self.frames.get(j as usize) else { break };
             for c in 0..2 {
-                let s = i16::from_le_bytes([out[c * 2], out[c * 2 + 1]]).saturating_add(m[c]);
+                let s = i16::from_le_bytes([out[c * 2], out[c * 2 + 1]]).saturating_add(scale(m[c], gain));
                 out[c * 2..c * 2 + 2].copy_from_slice(&s.to_le_bytes());
             }
         }
@@ -373,7 +408,7 @@ mod tests {
 
         // A packet starting one frame later picks up the mic from frame 1.
         let mut p = pcm(&[[1, 1], [10_000, -10_000], [5, 5]]);
-        tl.mix_into(at(t0, 1), &mut p);
+        tl.mix_into(at(t0, 1), &mut p, 1.0);
         assert_eq!(frames_of(&p), vec![[31, 41], [32_767, -32_768], [6, 6]]);
         assert!(tl.is_empty(), "consumed through the packet's end");
 
@@ -381,11 +416,11 @@ mod tests {
         let mut tl = MicTimeline::default();
         tl.push(at(t0, 2), &[[7, 7], [8, 8]]);
         let mut p = pcm(&[[0, 0]; 3]);
-        tl.mix_into(t0, &mut p);
+        tl.mix_into(t0, &mut p, 1.0);
         assert_eq!(frames_of(&p), vec![[0, 0], [0, 0], [7, 7]]);
         assert_eq!(tl.len_frames(), 1);
         let mut p = pcm(&[[0, 0]; 2]);
-        tl.mix_into(at(t0, 3), &mut p);
+        tl.mix_into(at(t0, 3), &mut p, 1.0);
         assert_eq!(frames_of(&p), vec![[8, 8], [0, 0]]);
     }
 
@@ -395,8 +430,48 @@ mod tests {
         let mut tl = MicTimeline::default();
         let orig = pcm(&[[123, -456], [7, 8]]);
         let mut p = orig.clone();
-        tl.mix_into(5_000_000, &mut p);
+        tl.mix_into(5_000_000, &mut p, 1.0);
         assert_eq!(p, orig);
+    }
+
+    /// The mic is mixed in at its volume: half, double (clipped), or muted.
+    #[test]
+    fn mixes_at_volume() {
+        assert_eq!(gain_of(100), 1.0);
+        assert_eq!(gain_of(50), 0.5);
+        assert_eq!(gain_of(999), 2.0, "capped at the slider's top");
+        assert_eq!(scale(-32768, 1.0), -32768);
+        assert_eq!(scale(20_000, 2.0), 32767);
+        assert_eq!(scale(-20_000, 2.0), -32768);
+        let t0 = 1_000_000_000;
+        for (gain, want) in [(0.5, [[105, -50], [10_000, 0]]), (2.0, [[120, -200], [32_767, 0]]), (0.0, [[100, 0], [0, 0]])] {
+            let mut tl = MicTimeline::default();
+            tl.push(t0, &[[10, -100], [20_000, 0]]);
+            let mut p = pcm(&[[100, 0], [0, 0]]);
+            tl.mix_into(t0, &mut p, gain);
+            assert_eq!(frames_of(&p), want, "gain {gain}");
+        }
+    }
+
+    #[test]
+    fn meter_reads_peak_in_decibels() {
+        assert_eq!(meter_level(&[]), 0.0);
+        assert_eq!(meter_level(&[[0, 0]]), 0.0);
+        assert_eq!(meter_level(&[[0, -32768]]), 1.0);
+        // -6 dBFS is a tenth down the scale; -60 and below read as nothing.
+        assert!((meter_level(&[[16384, 3]]) - 0.9).abs() < 0.001);
+        assert_eq!(meter_level(&[[30, 30]]), 0.0);
+    }
+
+    #[test]
+    fn take_empties_the_timeline() {
+        let t0 = 10_000_000;
+        let mut tl = MicTimeline::default();
+        tl.push(t0, &[[1, 1], [2, 2]]);
+        assert_eq!(tl.take(), vec![[1, 1], [2, 2]]);
+        assert!(tl.is_empty() && tl.take().is_empty());
+        tl.push(at(t0, 2), &[[3, 3]]);
+        assert_eq!(tl.take(), vec![[3, 3]]);
     }
 
     #[test]
@@ -416,7 +491,7 @@ mod tests {
         tl.push(late, &[[5, 5]]);
         assert_eq!(tl.end(), Some(at(t0, 482 + 2401)));
         let mut p = pcm(&[[0, 0]; 3]);
-        tl.mix_into(at(t0, 482 + 2399), &mut p);
+        tl.mix_into(at(t0, 482 + 2399), &mut p, 1.0);
         assert_eq!(frames_of(&p), vec![[0, 0], [5, 5], [0, 0]]);
         // A jump of seconds (device restarted) starts over.
         tl.push(t0 + 600_000_000, &[[9, 9]]);
@@ -438,7 +513,7 @@ mod tests {
             if i % 3 == 2 {
                 let start = k - 1440;
                 let mut p = pcm(&vec![[0, 0]; 1440]);
-                tl.mix_into(at(t0, start), &mut p);
+                tl.mix_into(at(t0, start), &mut p, 1.0);
                 let got = frames_of(&p);
                 assert_eq!(got[0][0] as i64, start % 1000, "packet {i}");
                 assert_eq!(got[1439][0] as i64, (k - 1) % 1000, "packet {i}");
