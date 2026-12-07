@@ -1915,6 +1915,14 @@ function drawRankChart(el, pts, top = null) {
   window.onresize = () => { clearTimeout(drawRankChart._t); drawRankChart._t = setTimeout(() => { if (document.body.contains(el)) drawRankChart(el, pts); }, 150); };
 }
 
+// The default device, the microphones present, and the chosen one even while
+// it's unplugged (by the name it had when chosen).
+function micOptions(list, chosen, chosenName) {
+  const opts = [["", "Default"], ...list.map((d) => [d.id, d.name])];
+  if (chosen && !list.some((d) => d.id === chosen)) opts.push([chosen, chosenName || chosen]);
+  return opts.map(([id, name]) => `<option value="${esc(id)}" ${id === (chosen || "") ? "selected" : ""}>${esc(name)}</option>`).join("");
+}
+
 async function renderSettings() {
   const s = (state.settings = await invoke("get_settings"));
   const q = (k, l, est) => `<button data-q="${k}" class="${s.quality === k ? "active" : ""}">${l}<small>${est}</small></button>`;
@@ -1943,6 +1951,10 @@ async function renderSettings() {
 
       <label class="k">Game audio</label>
       <div><label class="switch"><input type="checkbox" id="f-audio" ${s.record_audio ? "checked" : ""}/> <span>Record system audio</span></label></div>
+
+      <label class="k" for="f-mic-dev">Microphone</label>
+      <div><div class="row mic-row"><label class="switch"><input type="checkbox" id="f-mic" ${s.record_mic ? "checked" : ""}/> <span>Record microphone</span></label>
+        <select id="f-mic-dev">${micOptions([], s.mic_device, s.mic_device_name)}</select></div></div>
 
       <label class="k">Diagnostics captures</label>
       <div><label class="switch"><input type="checkbox" id="f-diag" ${s.diagnostics ? "checked" : ""}/> <span>Save screenshots and text-recognition logs during games</span></label>
@@ -1993,6 +2005,9 @@ async function renderSettings() {
     $$("#f-rf button").forEach((x) => { x.classList.toggle("active", x === b); x.setAttribute("aria-checked", String(x === b)); });
     $("#f-modes").hidden = recordFilter !== "custom";
   }));
+  const micSync = () => { const a = $("#f-audio").checked; $("#f-mic").disabled = !a; $("#f-mic-dev").disabled = !a || !$("#f-mic").checked; };
+  $("#f-audio").onchange = micSync; $("#f-mic").onchange = micSync; micSync();
+  invoke("list_mics").then((list) => { const sel = $("#f-mic-dev"); if (sel && list) { const v = sel.value, name = sel.selectedOptions[0]?.textContent || ""; sel.innerHTML = micOptions(list, v, name); } }).catch(() => {});
   $("#open-dir").onclick = () => invoke("open_path", { path: $("#f-dir").value });
   $("#open-cfg").onclick = () => invoke("open_config_dir");
   $("#kofi-full").onclick = () => invoke("open_support").catch(() => {});
@@ -2007,7 +2022,7 @@ async function renderSettings() {
     try { await invoke("start_overhead_test"); toast("Measuring overhead for the next 11 minutes."); } catch (err) { toast(esc(err)); }
   };
   $("#save").onclick = async () => {
-    const next = { ...s, player_name: $("#f-name").value.trim(), quality, storage_cap_gb: Number($("#f-cap").value) || 40, recordings_dir: $("#f-dir").value.trim(), record_audio: $("#f-audio").checked, diagnostics: $("#f-diag").checked, close_to_tray: $("#f-tray").checked, start_with_windows: $("#f-startup").checked, check_updates: $("#f-updates").checked, top500: $("#f-top500").checked, lead_in_s: Math.max(0, Math.min(30, Number($("#f-lead").value) || 0)), game_process: $("#f-proc").value.trim() || "Discovery*.exe", chunk_seconds: Number($("#f-chunk").value) || 120, capture_engine: $("#f-engine").value, record_filter: recordFilter, record_modes: $$("#f-modes input:checked").map((i) => i.value) };
+    const next = { ...s, player_name: $("#f-name").value.trim(), quality, storage_cap_gb: Number($("#f-cap").value) || 40, recordings_dir: $("#f-dir").value.trim(), record_audio: $("#f-audio").checked, record_mic: $("#f-mic").checked, mic_device: $("#f-mic-dev").value, mic_device_name: $("#f-mic-dev").value ? $("#f-mic-dev").selectedOptions[0]?.textContent || "" : "", diagnostics: $("#f-diag").checked, close_to_tray: $("#f-tray").checked, start_with_windows: $("#f-startup").checked, check_updates: $("#f-updates").checked, top500: $("#f-top500").checked, lead_in_s: Math.max(0, Math.min(30, Number($("#f-lead").value) || 0)), game_process: $("#f-proc").value.trim() || "Discovery*.exe", chunk_seconds: Number($("#f-chunk").value) || 120, capture_engine: $("#f-engine").value, record_filter: recordFilter, record_modes: $$("#f-modes input:checked").map((i) => i.value) };
     try { state.settings = await invoke("save_settings", { settings: next }); $("#saved").textContent = "Saved"; setTimeout(() => ($("#saved").textContent = ""), 2000); }
     catch (e) { $("#saved").textContent = String(e); }
   };
@@ -2191,7 +2206,7 @@ var MockBackend = (() => {
     { id: "2026-11-26_09-30-00", started_ms: s0 - 2 * 3600e3, ended_ms: s0 - 2 * 3600e3 + 31 * 60e3, mode: "Ranked", tournament: true, result: "victory", matches: 3, totals: st(14, 6, 5, 3, true, 41000), footage_deleted: false, footage_bytes: 9.1e8, ranked: rk(1, 120), map: "Kyoto 1568" },
     { id: "2026-11-26_08-50-00", started_ms: s0 - 3 * 3600e3, ended_ms: s0 - 3 * 3600e3 + 18 * 60e3, mode: "Ranked", tournament: true, result: "out", matches: 2, totals: st(6, 7, 1, 0, true, 9000), footage_deleted: false, footage_bytes: 5.2e8, ranked: rk(3, null), map: "Seoul" },
     { id: "2026-11-25_20-00-00", started_ms: now - 30 * 3600e3, ended_ms: now - 30 * 3600e3 + 14 * 60e3, mode: "Quick Cash", tournament: false, result: "victory", matches: 1, totals: st(9, 3, 4, 2, true, 7000), footage_deleted: true, footage_bytes: 0 }];
-  let settings = { player_name: "", quality: "low", record_audio: true, recordings_dir: "C:\\Users\\you\\Videos\\Finals Replay", storage_cap_gb: 40, game_process: "Discovery*.exe", diagnostics: true, diagnostics_cap_gb: 3, chunk_seconds: 120, close_to_tray: true, start_with_windows: true, check_updates: true, setup_done: !new URLSearchParams(location.search).has("setup") };
+  let settings = { player_name: "", quality: "low", record_audio: true, record_mic: false, mic_device: "", mic_device_name: "", recordings_dir: "C:\\Users\\you\\Videos\\Finals Replay", storage_cap_gb: 40, game_process: "Discovery*.exe", diagnostics: true, diagnostics_cap_gb: 3, chunk_seconds: 120, close_to_tray: true, start_with_windows: true, check_updates: true, setup_done: !new URLSearchParams(location.search).has("setup") };
   const status = { game_running: true, capturing: true, recording: true, phase: "in_match", errors: [], footage_gb: 3.4, cap_gb: 40, frames_encoded: 1000, perf: { engine: "hardware", frames: 3600, cb_avg_us: 210, cb_max_us: 1900, wait_avg_us: 0, wait_max_us: 0, queue_avg: 0.4, queue_max: 3, duplicated: 0, dropped: 0 }, engine_fallback: false, ocr_ms: 22, ocr_ok: true, player_name_missing: true, diagnostics: true, last_frame_age_ms: 30, profile_warning: null,
     live: { id: "live", started_ms: now - 9 * 60e3, mode: "World Tour", tournament: true, matches: [{ label: "Round 1", ended: true, stats: st(3, 1, 1, 0, true, 12000) }, { label: "Round 2", ended: false, stats: st(1, 0, 0, 1, false, null) }], totals: st(4, 1, 1, 1, true, 12000), recent: [[now - 60e3, "elim", "VICTIM99"], [now - 200e3, "death", "BADGUY"]] } };
   return {
@@ -2202,6 +2217,7 @@ var MockBackend = (() => {
         case "get_status": return status;
         case "take_open_game": return null;
         case "app_version": return "0.2.0";
+        case "list_mics": return [{ id: "{0.0.1.00000000}.{mic-array}", name: "Microphone Array (Realtek Audio)" }, { id: "{0.0.1.00000000}.{headset}", name: "Headset Microphone (USB Audio)" }];
         case "get_update": case "check_update":
           return new URLSearchParams(location.search).has("update") ? { version: "0.3.0", current: "0.2.0", notes: "- Update from inside the app\n- Faster exports" } : null;
         case "install_update": {

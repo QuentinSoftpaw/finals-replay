@@ -9,7 +9,7 @@
 //!                [--layout layout.json] [--out <recordings dir>] [--quiet]
 //!       Analyse a video file (stream VOD, clip) as if it were played live.
 //!   hud-replay capture-test <process.exe> <seconds> <out_dir> [--quality low|medium|high]
-//!                [--engine standard|hardware] [--chunk SECS] [--no-audio]
+//!                [--engine standard|hardware] [--chunk SECS] [--no-audio] [--mic[=ID]]
 //!       Record a window through the real capture/encode/audio path, printing
 //!       per-chunk capture/encode cost and the process's CPU use.
 //!   hud-replay health <chunks_dir|file.mp4> [--json]
@@ -523,6 +523,8 @@ fn cmd_capture_test(args: &[String]) -> Result<()> {
     };
     let chunk_seconds: u32 = arg_value(args, "--chunk").and_then(|s| s.parse().ok()).unwrap_or(30);
     let audio_on = !args.iter().any(|a| a == "--no-audio");
+    // --mic mixes in the default microphone, --mic=<device id> a chosen one.
+    let mic = args.iter().find_map(|a| if a == "--mic" { Some(String::new()) } else { a.strip_prefix("--mic=").map(str::to_string) }).filter(|_| audio_on);
     std::fs::create_dir_all(&out)?;
     let (pid, hwnd) = game::find_game_window(exe).ok_or_else(|| anyhow!("no window for {exe}"))?;
     println!("capturing {exe} pid={pid} size={:?}", game::window_size(hwnd));
@@ -537,11 +539,11 @@ fn cmd_capture_test(args: &[String]) -> Result<()> {
         ev_tx,
     ));
     shared.want_record.store(true, Ordering::Relaxed);
-    println!("engine requested: {engine:?}, quality {quality:?}, chunk {chunk_seconds}s, audio {audio_on}");
+    println!("engine requested: {engine:?}, quality {quality:?}, chunk {chunk_seconds}s, audio {audio_on}, mic {mic:?}");
     let cpu0 = process_cpu_100ns();
     let wall0 = Instant::now();
     let audio_stop = Arc::new(AtomicBool::new(false));
-    let audio_thread = audio::spawn(audio_tx, audio_stop.clone());
+    let audio_thread = audio::spawn(audio_tx, audio_stop.clone(), Arc::new(parking_lot::Mutex::new(mic)));
     let fps = quality.preset().fps as u64;
     let cs = Settings::new(
         Window::from_raw_hwnd(hwnd.0),

@@ -3,13 +3,18 @@
 //! Loopback delivers nothing while nothing is playing, so this thread pads the
 //! stream with silence to keep it continuous and in step with the QPC clock.
 //! It reinitialises automatically if the default device changes.
+//!
+//! With a microphone chosen, each packet waits briefly for the mic samples of
+//! the same span (`mic`, `audio_mix`) and goes out with them mixed in. With
+//! none, packets pass through untouched.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
-use crossbeam_channel::Sender;
+use crossbeam_channel::{RecvTimeoutError, Sender};
+use parking_lot::Mutex;
 use windows::Win32::Media::Audio::{
     AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
     AUDCLNT_STREAMFLAGS_LOOPBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, IAudioCaptureClient, IAudioClient,
@@ -17,6 +22,7 @@ use windows::Win32::Media::Audio::{
 };
 use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
 
+use crate::audio_mix::{MicTimeline, packet_ready};
 use crate::clock;
 use crate::encoder::{AUDIO_BLOCK, AUDIO_CHANNELS, AUDIO_RATE};
 
@@ -35,7 +41,96 @@ impl AudioPacket {
     }
 }
 
-pub fn spawn(tx: Sender<AudioPacket>, stop: Arc<AtomicBool>) -> std::thread::JoinHandle<()> {
+/// The microphone to mix in: `None` for none, `Some("")` for the default
+/// device, else a device id. Read live, so a change applies at once.
+pub type MicChoice = Arc<Mutex<Option<String>>>;
+
+/// Runs system-audio capture (and the chosen microphone) until `stop`.
+pub fn spawn(tx: Sender<AudioPacket>, stop: Arc<AtomicBool>, mic: MicChoice) -> std::thread::JoinHandle<()> {
+    std::thread::Builder::new()
+        .name("audio-mix".into())
+        .spawn(move || {
+            let (raw_tx, raw_rx) = crossbeam_channel::bounded::<AudioPacket>(2_000);
+            let loopback = spawn_loopback(raw_tx, stop.clone());
+            let mut m = Mixer::default();
+            while !stop.load(Ordering::Relaxed) {
+                m.follow(mic.lock().clone());
+                match raw_rx.recv_timeout(Duration::from_millis(10)) {
+                    Ok(p) => m.pending.push_back(p),
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+                while let Ok(p) = raw_rx.try_recv() {
+                    m.pending.push_back(p);
+                }
+                m.flush(&tx, false);
+            }
+            let _ = loopback.join();
+            while let Ok(p) = raw_rx.try_recv() {
+                m.pending.push_back(p);
+            }
+            m.flush(&tx, true);
+            m.follow(None);
+        })
+        .expect("spawn audio mix thread")
+}
+
+/// Holds system-audio packets until the mic has caught up with them.
+#[derive(Default)]
+struct Mixer {
+    pending: std::collections::VecDeque<AudioPacket>,
+    mic: Option<MicRun>,
+}
+
+struct MicRun {
+    device: String,
+    timeline: Arc<Mutex<MicTimeline>>,
+    live: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+impl Mixer {
+    /// Starts, stops or switches the mic thread to match `choice`.
+    fn follow(&mut self, choice: Option<String>) {
+        if self.mic.as_ref().map(|m| &m.device) == choice.as_ref() {
+            return;
+        }
+        if let Some(m) = self.mic.take() {
+            m.stop.store(true, Ordering::Relaxed);
+            let _ = m.thread.join();
+        }
+        if let Some(device) = choice {
+            let timeline = Arc::new(Mutex::new(MicTimeline::default()));
+            let live = Arc::new(AtomicBool::new(false));
+            let stop = Arc::new(AtomicBool::new(false));
+            let thread = crate::mic::spawn(device.clone(), timeline.clone(), live.clone(), stop.clone());
+            self.mic = Some(MicRun { device, timeline, live, stop, thread });
+        }
+    }
+
+    /// Sends on every packet that's ready (all of them with `all`).
+    fn flush(&mut self, tx: &Sender<AudioPacket>, all: bool) {
+        let now = clock::qpc_100ns();
+        while let Some(p) = self.pending.front() {
+            let Some(m) = &self.mic else {
+                let _ = tx.try_send(self.pending.pop_front().unwrap());
+                continue;
+            };
+            let end = p.qpc_100ns + p.duration_100ns();
+            let mut tl = m.timeline.lock();
+            if !all && !packet_ready(end, tl.end(), m.live.load(Ordering::Relaxed), now) {
+                break;
+            }
+            let mut p = self.pending.pop_front().unwrap();
+            tl.mix_into(p.qpc_100ns, &mut p.pcm);
+            drop(tl);
+            let _ = tx.try_send(p);
+        }
+    }
+}
+
+fn spawn_loopback(tx: Sender<AudioPacket>, stop: Arc<AtomicBool>) -> std::thread::JoinHandle<()> {
     std::thread::Builder::new()
         .name("audio-loopback".into())
         .spawn(move || {

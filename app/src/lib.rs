@@ -28,12 +28,14 @@
 //!    scoreboard carrying on).
 //!
 //! Pure logic (testable without the game): `types`, `hud`, `text`, `detector`,
-//! `session`, `calibrate`, `lobby`, `ranked`, `settings`, `store`.
-//! Windows plumbing: `clock`, `ocr`, `encoder`, `audio`, `capture`, `game`,
+//! `session`, `calibrate`, `lobby`, `ranked`, `settings`, `store`,
+//! `audio_mix`.
+//! Windows plumbing: `clock`, `ocr`, `encoder`, `audio`, `mic`, `capture`, `game`,
 //! `diagnostics`, `engine`.
 
 pub mod align;
 pub mod audio;
+pub mod audio_mix;
 pub mod autostart;
 pub mod calibrate;
 pub mod capture;
@@ -49,6 +51,7 @@ pub mod game;
 pub mod hud;
 pub mod layout;
 pub mod lobby;
+pub mod mic;
 pub mod logging;
 pub mod mp4info;
 pub mod ocr;
